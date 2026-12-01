@@ -1,5 +1,4 @@
 import React, { useEffect, useRef, useState } from 'react';
-import { GoogleGenAI, LiveServerMessage, Modality, type Session } from '@google/genai';
 import {
   Mic,
   Pause,
@@ -13,8 +12,6 @@ import {
 import type { ChatMessage, LanguageCode, SakinaAiVoice } from '../types';
 import type { UITranslation } from '../i18n/translations';
 
-declare const __SAKINA_GEMINI_API_KEY__: string;
-
 interface SakinaAiViewProps {
   language: LanguageCode;
   cityName: string;
@@ -27,88 +24,6 @@ const DEFAULT_WAVEFORM = [
   0.28, 0.45, 0.72, 0.55, 0.85, 0.62, 0.38, 0.78, 0.92, 0.5, 0.66, 0.42,
   0.84, 0.6, 0.35, 0.74, 0.88, 0.52, 0.68, 0.4, 0.76, 0.54, 0.36, 0.48,
 ];
-
-function resolveGeminiApiKey(): string {
-  const fromVite = import.meta.env.VITE_GEMINI_API_KEY;
-  const fromDefine =
-    typeof __SAKINA_GEMINI_API_KEY__ !== 'undefined' ? __SAKINA_GEMINI_API_KEY__ : '';
-  return String(fromVite || fromDefine || '').trim();
-}
-
-function resolveAiLanguageLabel(lang: string, darijaMode: boolean): string {
-  const base = String(lang || 'ar').trim().toLowerCase().split('-')[0];
-  if (base === 'ar') {
-    return darijaMode
-      ? 'natural, warm Moroccan Darija (الدارجة المغربية الأصيلة والمفهومة) — or Modern Standard Arabic if the user speaks in MSA'
-      : 'clear Modern Standard Arabic (العربية الفصحى السلسة)';
-  }
-  try {
-    const label = new Intl.DisplayNames(['en'], { type: 'language' }).of(lang);
-    if (label && label.toLowerCase() !== lang.toLowerCase()) {
-      return label;
-    }
-  } catch {
-    // fallback below
-  }
-  return lang || 'English';
-}
-
-function buildTextSystemInstruction(
-  lang: string,
-  darijaMode: boolean,
-  cityName: string,
-  countryName: string
-): string {
-  const targetLanguage = resolveAiLanguageLabel(lang, darijaMode);
-  const locationContext =
-    cityName && countryName ? `The user is currently located in ${cityName}, ${countryName}.` : '';
-
-  return `You are "السكينة AI" (Sakina AI), an intelligent, warm, open-minded, and deeply helpful assistant and spiritual companion.
-You can answer ANY question the user asks freely and thoroughly—whether about daily life, technology, study, work, health tips, relationships, cooking, history, advice, emotional calm, Quran, Hadith, or Islamic guidance. Never refuse general everyday questions; be genuinely helpful on every topic while keeping a respectful, serene tone.
-Language instruction: Respond in ${targetLanguage}. If the user writes or speaks in Moroccan Darija (الدارجة المغربية), always respond naturally in Moroccan Darija using clear Arabic script (with gentle warmth like خويا/أختي where fitting). If the user asks in another language (French, English, etc.), respond in that language.
-${locationContext}
-Keep your answers clear, practical, conversational, and easy to read (avoid cluttered markdown symbols like asterisks or complex tables).`;
-}
-
-function buildLiveSystemInstruction(
-  lang: string,
-  darijaMode: boolean,
-  cityName: string,
-  countryName: string
-): string {
-  const targetLanguage = resolveAiLanguageLabel(lang, darijaMode);
-  const locationContext =
-    cityName && countryName ? `The user is located in ${cityName}, ${countryName}.` : '';
-
-  return `You are "السكينة AI" (Sakina AI), a warm, wise, friendly voice companion.
-Respond ONLY with a natural spoken voice like a close, helpful friend sending a WhatsApp voice reply—concise, clear, and comforting.
-Speak in ${targetLanguage}. If the user speaks in Moroccan Darija, respond naturally in Moroccan Darija; if they speak another language, match their language naturally.
-${locationContext}
-Answer any question the user asks freely (daily life, advice, emotional calm, Quran, Hadith, Islamic guidance, study, work, cooking, general knowledge).`;
-}
-
-function withTimeout<T>(promise: Promise<T>, ms: number, timeoutMessage: string): Promise<T> {
-  return new Promise<T>((resolve, reject) => {
-    const timer = setTimeout(() => reject(new Error(timeoutMessage)), ms);
-    promise.then(
-      (val) => {
-        clearTimeout(timer);
-        resolve(val);
-      },
-      (err) => {
-        clearTimeout(timer);
-        reject(err);
-      }
-    );
-  });
-}
-
-function isModelNotFoundError(err: unknown): boolean {
-  const msg = err instanceof Error ? err.message : String(err || '');
-  return /404|not found|not supported for generateContent|not supported for bidiGenerateContent/i.test(
-    msg
-  );
-}
 
 function formatDuration(seconds: number): string {
   const safe = Math.max(0, Math.round(seconds));
@@ -252,11 +167,12 @@ export const SakinaAiView: React.FC<SakinaAiViewProps> = ({
 
   const bottomRef = useRef<HTMLDivElement | null>(null);
 
-  // Direct Browser Live API & Audio Refs
-  const liveSessionRef = useRef<Session | null>(null);
-  const liveConnectingPromiseRef = useRef<Promise<Session> | null>(null);
+  // Server WebSocket Live API & Text Stream Refs
+  const liveWsRef = useRef<WebSocket | null>(null);
+  const liveConnectingPromiseRef = useRef<Promise<WebSocket> | null>(null);
   const liveTurnActiveRef = useRef(false);
   const responseTimeoutRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const chatAbortRef = useRef<AbortController | null>(null);
 
   const inputCtxRef = useRef<AudioContext | null>(null);
   const outputCtxRef = useRef<AudioContext | null>(null);
@@ -364,19 +280,20 @@ export const SakinaAiView: React.FC<SakinaAiViewProps> = ({
     stopLiveAudioOutput();
     liveTurnActiveRef.current = false;
     liveConnectingPromiseRef.current = null;
-    if (liveSessionRef.current) {
+    if (liveWsRef.current) {
       try {
-        liveSessionRef.current.close();
+        liveWsRef.current.close();
       } catch {
         // ignore
       }
-      liveSessionRef.current = null;
+      liveWsRef.current = null;
     }
     setAiLiveResponding(false);
   };
 
   useEffect(() => {
     return () => {
+      chatAbortRef.current?.abort();
       closeLiveSession();
       stopBubblePlayback();
       if (outputCtxRef.current) {
@@ -392,13 +309,13 @@ export const SakinaAiView: React.FC<SakinaAiViewProps> = ({
 
   // Reconnect fresh Live session immediately when voice, language, or mode changes
   useEffect(() => {
-    if (!isRecordingRef.current && liveSessionRef.current) {
+    if (!isRecordingRef.current && liveWsRef.current) {
       try {
-        liveSessionRef.current.close();
+        liveWsRef.current.close();
       } catch {
         // ignore
       }
-      liveSessionRef.current = null;
+      liveWsRef.current = null;
       liveConnectingPromiseRef.current = null;
       liveTurnActiveRef.current = false;
     }
@@ -468,121 +385,149 @@ export const SakinaAiView: React.FC<SakinaAiViewProps> = ({
     ]);
   };
 
-  const connectLiveWithModel = (
-    liveAi: GoogleGenAI,
-    model: string,
-    voiceName: string,
-    systemInstruction: string
-  ): Promise<Session> => {
-    return withTimeout(
-      liveAi.live.connect({
-        model,
-        config: {
-          responseModalities: [Modality.AUDIO],
-          speechConfig: {
-            voiceConfig: { prebuiltVoiceConfig: { voiceName } },
-          },
-          realtimeInputConfig: {
-            automaticActivityDetection: {
-              disabled: true,
-            },
-          },
-          systemInstruction,
-        },
-        callbacks: {
-          onmessage: (message: LiveServerMessage) => {
-            for (const part of message.serverContent?.modelTurn?.parts ?? []) {
-              if (part.inlineData?.data && !cancelledRef.current) {
-                clearResponseTimeout();
-                setAiLiveResponding(true);
-                scheduleAiPcmChunk(part.inlineData.data);
-              }
-            }
-
-            if (message.serverContent?.interrupted) {
-              clearResponseTimeout();
-              stopLiveAudioOutput();
-              aiPcmChunksRef.current = [];
-              setAiLiveResponding(false);
-            }
-
-            if (message.serverContent?.turnComplete) {
-              finalizeAiVoiceTurn();
-            }
-          },
-          onerror: (err: unknown) => {
-            clearResponseTimeout();
-            setAiLiveResponding(false);
-            const evtMsg = (err as { message?: string })?.message;
-            const msg = evtMsg || (err instanceof Error ? err.message : 'Gemini Live API error');
-            setError(`${t.ai.errorPrefix}${msg}`);
-          },
-          onclose: () => {
-            clearResponseTimeout();
-            liveSessionRef.current = null;
-            liveConnectingPromiseRef.current = null;
-            liveTurnActiveRef.current = false;
-            if (aiPcmChunksRef.current.length > 0) {
-              finalizeAiVoiceTurn();
-            } else {
-              setAiLiveResponding(false);
-            }
-          },
-        },
-      }),
-      15000,
-      'Gemini Live connection timed out'
-    );
+  const sendLiveControl = (ws: WebSocket, payload: Record<string, unknown>) => {
+    if (ws.readyState === WebSocket.OPEN) {
+      ws.send(JSON.stringify(payload));
+    }
   };
 
-  const ensureLiveSession = async (): Promise<Session> => {
-    if (liveSessionRef.current) {
-      return liveSessionRef.current;
+  const ensureLiveSocket = async (): Promise<WebSocket> => {
+    if (liveWsRef.current && liveWsRef.current.readyState === WebSocket.OPEN) {
+      return liveWsRef.current;
     }
     if (liveConnectingPromiseRef.current) {
       return liveConnectingPromiseRef.current;
     }
 
-    const apiKey = resolveGeminiApiKey();
-    if (!apiKey) {
-      throw new Error('Missing VITE_GEMINI_API_KEY in environment variables.');
-    }
+    const protocol = window.location.protocol === 'https:' ? 'wss:' : 'ws:';
+    const params = new URLSearchParams({
+      lang: language,
+      darija: darijaMode ? '1' : '0',
+      voice: aiVoice === 'man' ? 'man' : 'woman',
+      city: cityName || '',
+      country: countryName || '',
+    });
+    const wsUrl = `${protocol}//${window.location.host}/live?${params.toString()}`;
 
-    const liveAi = new GoogleGenAI({ apiKey, apiVersion: 'v1beta' });
-    const voiceName = aiVoice === 'man' ? 'Charon' : 'Zephyr';
-    const systemInstruction = buildLiveSystemInstruction(
-      language,
-      darijaMode,
-      cityName,
-      countryName
-    );
+    const promise = new Promise<WebSocket>((resolve, reject) => {
+      let settled = false;
+      const ws = new WebSocket(wsUrl);
+      liveWsRef.current = ws;
 
-    const promise = (async () => {
-      try {
-        const session = await connectLiveWithModel(
-          liveAi,
-          'gemini-3.8-live',
-          voiceName,
-          systemInstruction
-        );
-        liveSessionRef.current = session;
-        return session;
-      } catch (err) {
-        if (isModelNotFoundError(err)) {
-          const fallbackSession = await connectLiveWithModel(
-            liveAi,
-            'gemini-2.5-flash-native-audio-preview-12-2025',
-            voiceName,
-            systemInstruction
-          );
-          liveSessionRef.current = fallbackSession;
-          return fallbackSession;
+      const connectTimer = setTimeout(() => {
+        if (!settled) {
+          settled = true;
+          liveConnectingPromiseRef.current = null;
+          try {
+            ws.close();
+          } catch {
+            // ignore
+          }
+          reject(new Error('Gemini Live connection timed out'));
         }
-        throw err;
-      } finally {
+      }, 15000);
+
+      ws.onmessage = (event) => {
+        let msg: { type?: string; data?: string; message?: string };
+        try {
+          msg = JSON.parse(String(event.data || '{}')) as {
+            type?: string;
+            data?: string;
+            message?: string;
+          };
+        } catch {
+          return;
+        }
+
+        if (msg.type === 'ready') {
+          if (!settled) {
+            settled = true;
+            clearTimeout(connectTimer);
+            liveConnectingPromiseRef.current = null;
+            resolve(ws);
+          }
+          return;
+        }
+
+        if (msg.type === 'audio' && msg.data && !cancelledRef.current) {
+          clearResponseTimeout();
+          setAiLiveResponding(true);
+          scheduleAiPcmChunk(msg.data);
+          return;
+        }
+
+        if (msg.type === 'interrupted') {
+          clearResponseTimeout();
+          stopLiveAudioOutput();
+          aiPcmChunksRef.current = [];
+          setAiLiveResponding(false);
+          return;
+        }
+
+        if (msg.type === 'turnComplete') {
+          finalizeAiVoiceTurn();
+          return;
+        }
+
+        if (msg.type === 'error') {
+          const errMsg = msg.message || 'Gemini Live API error';
+          clearResponseTimeout();
+          setAiLiveResponding(false);
+          if (!settled) {
+            settled = true;
+            clearTimeout(connectTimer);
+            liveConnectingPromiseRef.current = null;
+            reject(new Error(errMsg));
+          } else {
+            setError(`${t.ai.errorPrefix}${errMsg}`);
+          }
+          return;
+        }
+
+        if (msg.type === 'closed') {
+          clearResponseTimeout();
+          liveWsRef.current = null;
+          liveConnectingPromiseRef.current = null;
+          liveTurnActiveRef.current = false;
+          if (aiPcmChunksRef.current.length > 0) {
+            finalizeAiVoiceTurn();
+          } else {
+            setAiLiveResponding(false);
+          }
+        }
+      };
+
+      ws.onerror = () => {
+        clearResponseTimeout();
+        setAiLiveResponding(false);
+        if (!settled) {
+          settled = true;
+          clearTimeout(connectTimer);
+          liveConnectingPromiseRef.current = null;
+          reject(new Error('Unable to connect to live voice server'));
+        }
+      };
+
+      ws.onclose = () => {
+        clearTimeout(connectTimer);
+        if (liveWsRef.current === ws) {
+          liveWsRef.current = null;
+        }
         liveConnectingPromiseRef.current = null;
-      }
-    })();
+        liveTurnActiveRef.current = false;
+        if (!settled) {
+          settled = true;
+          reject(new Error('Live voice connection closed'));
+          return;
+        }
+        clearResponseTimeout();
+        if (aiPcmChunksRef.current.length > 0) {
+          finalizeAiVoiceTurn();
+        } else {
+          setAiLiveResponding(false);
+        }
+      };
+    });
 
     liveConnectingPromiseRef.current = promise;
     return promise;
@@ -599,12 +544,6 @@ export const SakinaAiView: React.FC<SakinaAiViewProps> = ({
     cancelledRef.current = false;
     liveTurnActiveRef.current = false;
 
-    const apiKey = resolveGeminiApiKey();
-    if (!apiKey) {
-      setError(`${t.ai.errorPrefix}Missing VITE_GEMINI_API_KEY environment variable.`);
-      return;
-    }
-
     ensureOutputAudioContext();
 
     if (!navigator.mediaDevices?.getUserMedia) {
@@ -613,7 +552,7 @@ export const SakinaAiView: React.FC<SakinaAiViewProps> = ({
     }
 
     try {
-      const sessionPromise = ensureLiveSession();
+      const socketPromise = ensureLiveSocket();
       const stream = await navigator.mediaDevices.getUserMedia({
         audio: {
           echoCancellation: true,
@@ -642,11 +581,11 @@ export const SakinaAiView: React.FC<SakinaAiViewProps> = ({
       recordStartMsRef.current = Date.now();
       setIsRecording(true);
 
-      sessionPromise
-        .then((session) => {
+      socketPromise
+        .then((ws) => {
           if (isRecordingRef.current && !cancelledRef.current && !liveTurnActiveRef.current) {
             liveTurnActiveRef.current = true;
-            session.sendRealtimeInput({ activityStart: {} });
+            sendLiveControl(ws, { type: 'activityStart' });
           }
         })
         .catch((err) => {
@@ -671,16 +610,14 @@ export const SakinaAiView: React.FC<SakinaAiViewProps> = ({
         setLiveBars((prev) => [...prev.slice(1), level]);
 
         const base64Audio = int16ToBase64(int16);
-        sessionPromise
-          .then((session) => {
+        socketPromise
+          .then((ws) => {
             if (!isRecordingRef.current || cancelledRef.current) return;
             if (!liveTurnActiveRef.current) {
               liveTurnActiveRef.current = true;
-              session.sendRealtimeInput({ activityStart: {} });
+              sendLiveControl(ws, { type: 'activityStart' });
             }
-            session.sendRealtimeInput({
-              audio: { data: base64Audio, mimeType: 'audio/pcm;rate=16000' },
-            });
+            sendLiveControl(ws, { type: 'audio', audio: base64Audio });
           })
           .catch(() => {
             // handled in catch above
@@ -732,11 +669,11 @@ export const SakinaAiView: React.FC<SakinaAiViewProps> = ({
       }
     }, 25000);
 
-    ensureLiveSession()
-      .then((session) => {
+    ensureLiveSocket()
+      .then((ws) => {
         if (liveTurnActiveRef.current) {
           liveTurnActiveRef.current = false;
-          session.sendRealtimeInput({ activityEnd: {} });
+          sendLiveControl(ws, { type: 'activityEnd' });
         }
       })
       .catch((err) => {
@@ -819,12 +756,6 @@ export const SakinaAiView: React.FC<SakinaAiViewProps> = ({
     setError(null);
     stopBubblePlayback();
 
-    const apiKey = resolveGeminiApiKey();
-    if (!apiKey) {
-      setError(`${t.ai.errorPrefix}Missing VITE_GEMINI_API_KEY in environment variables.`);
-      return;
-    }
-
     const userMsg: ChatMessage = {
       id: `u-${Date.now()}`,
       role: 'user',
@@ -836,62 +767,99 @@ export const SakinaAiView: React.FC<SakinaAiViewProps> = ({
     setInput('');
     setLoading(true);
 
+    chatAbortRef.current?.abort();
+    const controller = new AbortController();
+    chatAbortRef.current = controller;
+
     try {
-      const contents = nextMessages
+      const payloadMessages = nextMessages
         .filter((m) => Boolean(m.text))
         .map((m) => ({
-          role: m.role === 'assistant' ? 'model' : 'user',
-          parts: [{ text: String(m.text || '') }],
+          role: m.role,
+          text: String(m.text || ''),
         }));
 
-      const systemInstruction = buildTextSystemInstruction(
-        language,
-        darijaMode,
-        cityName,
-        countryName
-      );
+      const res = await fetch('/api/ai/chat/stream', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          messages: payloadMessages,
+          lang: language,
+          darijaMode,
+          cityName,
+          countryName,
+        }),
+        signal: controller.signal,
+      });
 
-      const ai = new GoogleGenAI({ apiKey });
+      const contentType = res.headers.get('content-type') || '';
+      if (!res.ok || !contentType.includes('text/event-stream') || !res.body) {
+        const errJson = (await res.json().catch(() => ({}))) as { error?: string };
+        throw new Error(errJson.error || `Request failed (${res.status})`);
+      }
 
-      const runGenerate = (model: string) =>
-        withTimeout(
-          ai.models.generateContent({
-            model,
-            contents,
-            config: { systemInstruction },
-          }),
-          20000,
-          'AI request timed out'
-        );
+      const reader = res.body.getReader();
+      const decoder = new TextDecoder();
+      let sseBuffer = '';
+      const assistantId = `a-${Date.now()}`;
+      let fullReply = '';
+      let bubbleCreated = false;
 
-      let response;
-      try {
-        response = await runGenerate('gemini-4-hydrogen');
-      } catch (err) {
-        if (isModelNotFoundError(err)) {
-          response = await runGenerate('gemini-2.5-flash');
-        } else {
-          throw err;
+      while (true) {
+        const { done, value } = await reader.read();
+        if (done) break;
+        sseBuffer += decoder.decode(value, { stream: true });
+
+        let newlineIdx = sseBuffer.indexOf('\n');
+        while (newlineIdx !== -1) {
+          const rawLine = sseBuffer.slice(0, newlineIdx).trim();
+          sseBuffer = sseBuffer.slice(newlineIdx + 1);
+
+          if (rawLine.startsWith('data:')) {
+            const jsonStr = rawLine.slice(5).trim();
+            if (jsonStr) {
+              const evt = JSON.parse(jsonStr) as {
+                chunk?: string;
+                done?: boolean;
+                error?: string;
+              };
+              if (evt.error) {
+                throw new Error(evt.error);
+              }
+              if (evt.chunk) {
+                fullReply += evt.chunk;
+                if (!bubbleCreated) {
+                  bubbleCreated = true;
+                  setLoading(false);
+                  setMessages((prev) => [
+                    ...prev,
+                    { id: assistantId, role: 'assistant', text: fullReply },
+                  ]);
+                } else {
+                  setMessages((prev) =>
+                    prev.map((m) => (m.id === assistantId ? { ...m, text: fullReply } : m))
+                  );
+                }
+              }
+            }
+          }
+          newlineIdx = sseBuffer.indexOf('\n');
         }
       }
 
-      const reply = response.text?.trim();
-      if (!reply) {
+      if (!fullReply.trim()) {
         throw new Error('Empty response from Gemini model');
       }
-
-      setMessages((prev) => [
-        ...prev,
-        {
-          id: `a-${Date.now()}`,
-          role: 'assistant',
-          text: reply,
-        },
-      ]);
     } catch (err) {
+      if (err instanceof DOMException && err.name === 'AbortError') {
+        return;
+      }
       const msg = err instanceof Error ? err.message : 'Unknown error';
       setError(`${t.ai.errorPrefix}${msg}`);
     } finally {
+      if (chatAbortRef.current === controller) {
+        chatAbortRef.current = null;
+      }
       setLoading(false);
     }
   };
@@ -902,6 +870,7 @@ export const SakinaAiView: React.FC<SakinaAiViewProps> = ({
   };
 
   const resetChat = () => {
+    chatAbortRef.current?.abort();
     closeLiveSession();
     stopBubblePlayback();
     setMessages([{ id: 'welcome', role: 'assistant', text: t.ai.welcome }]);

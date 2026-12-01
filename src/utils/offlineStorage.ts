@@ -397,11 +397,33 @@ async function saveNotificationConfigIdb(config: unknown): Promise<void> {
   }
 }
 
+export async function cancelAllAdhanNotificationsInSw(): Promise<void> {
+  await saveNotificationConfigIdb({
+    adhanMode: 'adhan_off',
+    schedule30Days: [],
+  });
+
+  if (!('serviceWorker' in navigator)) return;
+  try {
+    const registration = await navigator.serviceWorker.ready;
+    registration.active?.postMessage({
+      type: 'CANCEL_ALL_NOTIFICATIONS',
+    });
+  } catch {
+    // ignore SW unavailable
+  }
+}
+
 export async function syncNotificationsWithSwAndServer(params: {
   calendar: Stored30DayCalendar;
   adhanSettings: AdhanSettings;
   language: LanguageCode;
 }): Promise<void> {
+  if (params.adhanSettings.mode === 'adhan_off') {
+    await cancelAllAdhanNotificationsInSw();
+    return;
+  }
+
   const compactDays = params.calendar.days.map((d) => ({
     dateKey: d.dateKey,
     fajrMs: d.fajrMs,
@@ -412,6 +434,8 @@ export async function syncNotificationsWithSwAndServer(params: {
   }));
 
   const payload = {
+    adhanMode: params.adhanSettings.mode,
+    muezzin: params.adhanSettings.muezzin,
     cityName: params.calendar.cityName,
     language: params.language,
     enabledPrayers: params.adhanSettings.enabledPrayers,
@@ -440,7 +464,8 @@ export async function showPrayerNotificationViaSw(params: {
   prayerKey: AdhanPrayerKey | 'test';
   muezzin?: MuezzinId;
   cityName: string;
-  alertType: 'adhan' | 'pre-alert';
+  alertType: 'adhan' | 'notif-only' | 'pre-alert';
+  silent?: boolean;
   tag: string;
 }): Promise<void> {
   if (typeof Notification === 'undefined' || Notification.permission !== 'granted') return;
@@ -449,6 +474,8 @@ export async function showPrayerNotificationViaSw(params: {
     params.alertType === 'adhan'
       ? `/?playAdhan=${params.prayerKey}${muezzinQuery}&city=${encodeURIComponent(params.cityName)}`
       : '/';
+  const isSilent = Boolean(params.silent || params.alertType === 'notif-only');
+  const isPersistent = params.alertType === 'adhan';
 
   try {
     if ('serviceWorker' in navigator) {
@@ -459,8 +486,9 @@ export async function showPrayerNotificationViaSw(params: {
         badge: '/pwa-192x192.png',
         tag: params.tag,
         renotify: true,
-        requireInteraction: params.alertType === 'adhan',
-        vibrate: [300, 150, 300],
+        requireInteraction: isPersistent,
+        silent: isSilent,
+        ...(isSilent ? {} : { vibrate: [300, 150, 300] }),
         data: {
           url: targetUrl,
           prayerKey: params.prayerKey,
@@ -475,6 +503,8 @@ export async function showPrayerNotificationViaSw(params: {
       body: params.body,
       icon: '/pwa-192x192.png',
       tag: params.tag,
+      silent: isSilent,
+      requireInteraction: isPersistent,
     });
   } catch {
     // ignore notification error
@@ -486,14 +516,21 @@ export async function scheduleTestAdhanIn2Min(params: {
   language: LanguageCode;
   muezzin?: MuezzinId;
   delaySeconds?: number;
+  adhanMode?: 'adhan_full' | 'adhan_notif' | 'adhan_off';
 }): Promise<{ targetMs: number; tag: string; pushScheduled: boolean }> {
   const delaySeconds = params.delaySeconds ?? 120;
   const muezzin: MuezzinId = params.muezzin || 'moroccan';
   const targetMs = Date.now() + delaySeconds * 1000;
   const tag = `test-adhan-${targetMs}`;
 
-  // Ensure Moroccan Adhan MP3 is cached for instant playback
-  void cacheSelectedAdhanAudio(muezzin);
+  if (params.adhanMode === 'adhan_off') {
+    return { targetMs, tag, pushScheduled: false };
+  }
+
+  // Ensure Moroccan Adhan MP3 is cached for instant playback when full Adhan is enabled
+  if (params.adhanMode !== 'adhan_notif') {
+    void cacheSelectedAdhanAudio(muezzin);
+  }
 
   if (!('serviceWorker' in navigator)) {
     return { targetMs, tag, pushScheduled: false };
@@ -508,6 +545,7 @@ export async function scheduleTestAdhanIn2Min(params: {
         cityName: params.cityName,
         language: params.language,
         muezzin,
+        adhanMode: params.adhanMode || 'adhan_full',
         tag,
       },
     });

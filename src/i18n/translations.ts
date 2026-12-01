@@ -45,6 +45,7 @@ export interface UITranslation {
     testAdhan: string;
     stopAdhan: string;
     adhanRingingPrefix: string;
+    adhanNotifPrefix: string;
     preAlert10MinPrefix: string;
   };
   prayers: Record<PrayerKey, string>;
@@ -180,6 +181,13 @@ export interface UITranslation {
     aiVoiceSubtitle: string;
     aiVoiceWoman: string;
     aiVoiceMan: string;
+    adhanModeTitle: string;
+    adhanModeFull: string;
+    adhanModeFullDesc: string;
+    adhanModeNotif: string;
+    adhanModeNotifDesc: string;
+    adhanModeOff: string;
+    adhanModeOffDesc: string;
     adhanPrayers: Record<AdhanPrayerKey, string>;
     methods: Record<CalculationMethodId, string>;
   };
@@ -240,6 +248,7 @@ export const TRANSLATIONS: Record<CoreLanguageCode, UITranslation> = {
       testAdhan: 'تجربة صوت الأذان',
       stopAdhan: 'إيقاف الأذان',
       adhanRingingPrefix: 'حان الآن وقت أذان',
+      adhanNotifPrefix: 'حان الآن وقت',
       preAlert10MinPrefix: 'تنبيه: باقي 10 دقائق على أذان',
     },
     prayers: {
@@ -401,6 +410,13 @@ export const TRANSLATIONS: Record<CoreLanguageCode, UITranslation> = {
       aiVoiceSubtitle: 'اختر الصوت الذي تجيبك به سكينة AI',
       aiVoiceWoman: 'صوت امرأة',
       aiVoiceMan: 'صوت رجل',
+      adhanModeTitle: 'وضع تنبيه الأذان',
+      adhanModeFull: 'أذان كامل فالخلفية',
+      adhanModeFullDesc: 'كيطلع إشعار كيبقى حتى تبرك عليه، وملي تفتحو كيخدم الأذان كامل',
+      adhanModeNotif: 'غير إشعار',
+      adhanModeNotifDesc: 'إشعار مكتوب فيه حان الآن وقت الصلاة بلا صوت',
+      adhanModeOff: 'طافي',
+      adhanModeOffDesc: 'إيقاف جميع الإشعارات وصوت الأذان',
       adhanPrayers: {
         fajr: 'الفجر',
         dhuhr: 'الظهر',
@@ -477,6 +493,7 @@ export const TRANSLATIONS: Record<CoreLanguageCode, UITranslation> = {
       testAdhan: 'Preview Adhan',
       stopAdhan: 'Stop Adhan',
       adhanRingingPrefix: 'Time for Adhan:',
+      adhanNotifPrefix: 'It is now time for',
       preAlert10MinPrefix: 'Reminder: 10 minutes until',
     },
     prayers: {
@@ -636,6 +653,13 @@ export const TRANSLATIONS: Record<CoreLanguageCode, UITranslation> = {
       aiVoiceSubtitle: 'Choose the voice Sakina AI uses to answer you',
       aiVoiceWoman: 'Woman voice',
       aiVoiceMan: 'Man voice',
+      adhanModeTitle: 'Adhan Alert Mode',
+      adhanModeFull: 'Full Adhan in background',
+      adhanModeFullDesc: 'Persistent notification; tap to open and play full Adhan',
+      adhanModeNotif: 'Notification only',
+      adhanModeNotifDesc: 'Silent prayer-time notification with no sound',
+      adhanModeOff: 'Off',
+      adhanModeOffDesc: 'Disable all Adhan alerts and notifications',
       adhanPrayers: {
         fajr: 'Fajr',
         dhuhr: 'Dhuhr',
@@ -712,6 +736,7 @@ export const TRANSLATIONS: Record<CoreLanguageCode, UITranslation> = {
       testAdhan: 'Tester l’Adhan',
       stopAdhan: 'Arrêter l’Adhan',
       adhanRingingPrefix: 'C’est l’heure de l’Adhan :',
+      adhanNotifPrefix: 'Il est maintenant l’heure de',
       preAlert10MinPrefix: 'Rappel : 10 minutes avant',
     },
     prayers: {
@@ -871,6 +896,13 @@ export const TRANSLATIONS: Record<CoreLanguageCode, UITranslation> = {
       aiVoiceSubtitle: 'Choisissez la voix avec laquelle Sakina AI vous répond',
       aiVoiceWoman: 'Voix de femme',
       aiVoiceMan: 'Voix d’homme',
+      adhanModeTitle: 'Mode d’alerte Adhan',
+      adhanModeFull: 'Adhan complet en arrière-plan',
+      adhanModeFullDesc: 'Notification persistante ; appuyez pour lancer l’Adhan complet',
+      adhanModeNotif: 'Notification seule',
+      adhanModeNotifDesc: 'Notification silencieuse sans son',
+      adhanModeOff: 'Désactivé',
+      adhanModeOffDesc: 'Supprimer toutes les notifications et l’Adhan',
       adhanPrayers: {
         fajr: 'Fajr',
         dhuhr: 'Dhuhr',
@@ -947,6 +979,7 @@ export const TRANSLATIONS: Record<CoreLanguageCode, UITranslation> = {
       testAdhan: 'Ezanı Dinle',
       stopAdhan: 'Ezanı Durdur',
       adhanRingingPrefix: 'Ezan Vakti:',
+      adhanNotifPrefix: 'Şimdi vakit girdi:',
       preAlert10MinPrefix: 'Hatırlatma: 10 dakika kaldı -',
     },
     prayers: {
@@ -1106,6 +1139,13 @@ export const TRANSLATIONS: Record<CoreLanguageCode, UITranslation> = {
       aiVoiceSubtitle: 'Sakina AI’nin sizi yanıtlayacağı sesi seçin',
       aiVoiceWoman: 'Kadın sesi',
       aiVoiceMan: 'Erkek sesi',
+      adhanModeTitle: 'Ezan Uyarı Modu',
+      adhanModeFull: 'Arka planda tam ezan',
+      adhanModeFullDesc: 'Kalıcı bildirim; dokunulduğunda tam ezan çalar',
+      adhanModeNotif: 'Sadece bildirim',
+      adhanModeNotifDesc: 'Sessiz namaz vakti bildirimi',
+      adhanModeOff: 'Kapalı',
+      adhanModeOffDesc: 'Tüm bildirimleri ve ezanı kapat',
       adhanPrayers: {
         fajr: 'Sabah',
         dhuhr: 'Öğle',
@@ -1182,6 +1222,7 @@ export const TRANSLATIONS: Record<CoreLanguageCode, UITranslation> = {
       testAdhan: 'اذان سنیں',
       stopAdhan: 'اذان بند کریں',
       adhanRingingPrefix: 'اذان کا وقت ہو گیا ہے:',
+      adhanNotifPrefix: 'اب وقت ہو گیا ہے',
       preAlert10MinPrefix: 'یاددہانی: 10 منٹ باقی ہیں -',
     },
     prayers: {
@@ -1341,6 +1382,13 @@ export const TRANSLATIONS: Record<CoreLanguageCode, UITranslation> = {
       aiVoiceSubtitle: 'وہ آواز منتخب کریں جس میں سکینہ AI جواب دے',
       aiVoiceWoman: 'خاتون کی آواز',
       aiVoiceMan: 'مرد کی آواز',
+      adhanModeTitle: 'اذان الرٹ موڈ',
+      adhanModeFull: 'پس منظر میں مکمل اذان',
+      adhanModeFullDesc: 'مستقل اطلاع؛ کھولنے پر مکمل اذان خودکار چلے گی',
+      adhanModeNotif: 'صرف اطلاع',
+      adhanModeNotifDesc: 'بغیر آواز کے نماز کے وقت کی اطلاع',
+      adhanModeOff: 'بند',
+      adhanModeOffDesc: 'تمام اطلاعات اور اذان بند کریں',
       adhanPrayers: {
         fajr: 'فجر',
         dhuhr: 'ظہر',
@@ -1417,6 +1465,7 @@ export const TRANSLATIONS: Record<CoreLanguageCode, UITranslation> = {
       testAdhan: 'Uji Suara Adzan',
       stopAdhan: 'Hentikan Adzan',
       adhanRingingPrefix: 'Waktu Adzan telah tiba:',
+      adhanNotifPrefix: 'Sekarang waktu sholat',
       preAlert10MinPrefix: 'Pengingat: 10 menit menuju',
     },
     prayers: {
@@ -1576,6 +1625,13 @@ export const TRANSLATIONS: Record<CoreLanguageCode, UITranslation> = {
       aiVoiceSubtitle: 'Pilih suara yang digunakan Sakina AI untuk menjawab Anda',
       aiVoiceWoman: 'Suara wanita',
       aiVoiceMan: 'Suara pria',
+      adhanModeTitle: 'Mode Peringatan Adzan',
+      adhanModeFull: 'Adzan penuh di latar belakang',
+      adhanModeFullDesc: 'Notifikasi tetap tampil hingga diketuk untuk memutar adzan penuh',
+      adhanModeNotif: 'Notifikasi saja',
+      adhanModeNotifDesc: 'Notifikasi waktu sholat tanpa suara',
+      adhanModeOff: 'Mati',
+      adhanModeOffDesc: 'Matikan semua notifikasi dan adzan',
       adhanPrayers: {
         fajr: 'Subuh',
         dhuhr: 'Dzuhur',
@@ -1652,6 +1708,7 @@ export const TRANSLATIONS: Record<CoreLanguageCode, UITranslation> = {
       testAdhan: 'Probar Adhan',
       stopAdhan: 'Detener Adhan',
       adhanRingingPrefix: 'Es hora del Adhan:',
+      adhanNotifPrefix: 'Ahora es la hora de',
       preAlert10MinPrefix: 'Recordatorio: 10 min para',
     },
     prayers: {
@@ -1811,6 +1868,13 @@ export const TRANSLATIONS: Record<CoreLanguageCode, UITranslation> = {
       aiVoiceSubtitle: 'Elige la voz con la que responde Sakina AI',
       aiVoiceWoman: 'Voz de mujer',
       aiVoiceMan: 'Voz de hombre',
+      adhanModeTitle: 'Modo de alerta del Adhan',
+      adhanModeFull: 'Adhan completo en segundo plano',
+      adhanModeFullDesc: 'Notificación fija; toca para abrir y reproducir el Adhan completo',
+      adhanModeNotif: 'Solo notificación',
+      adhanModeNotifDesc: 'Notificación silenciosa sin audio',
+      adhanModeOff: 'Apagado',
+      adhanModeOffDesc: 'Desactivar todas las notificaciones y el Adhan',
       adhanPrayers: {
         fajr: 'Fajr',
         dhuhr: 'Dhuhr',

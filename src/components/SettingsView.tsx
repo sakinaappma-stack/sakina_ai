@@ -1,6 +1,7 @@
 import React, { useMemo, useState } from 'react';
 import {
   Bell,
+  BellOff,
   Check,
   CheckCircle2,
   ChevronDown,
@@ -21,6 +22,7 @@ import {
   VolumeX,
 } from 'lucide-react';
 import type {
+  AdhanMode,
   AdhanPrayerKey,
   AppSettings,
   CalculationMethodId,
@@ -40,6 +42,7 @@ interface SettingsViewProps {
   isAdhanAudioCached: boolean;
   testAdhanRemainingSec: number | null;
   onRequestNotificationPermission: () => void;
+  onSelectAdhanMode: (mode: AdhanMode) => void;
   onToggleAdhanPreview: () => void;
   onScheduleTestAdhan2Min: () => void;
   onCancelTestAdhan: () => void;
@@ -73,6 +76,7 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
   isAdhanAudioCached,
   testAdhanRemainingSec,
   onRequestNotificationPermission,
+  onSelectAdhanMode,
   onToggleAdhanPreview,
   onScheduleTestAdhan2Min,
   onCancelTestAdhan,
@@ -378,6 +382,76 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
               {isAdhanPreviewPlaying ? <VolumeX className="w-4 h-4" /> : <Volume2 className="w-4 h-4" />}
               <span>{isAdhanPreviewPlaying ? t.settings.stopPreview : t.settings.previewAdhan}</span>
             </button>
+          </div>
+
+          <div className="space-y-2">
+            <span className="block text-xs font-semibold text-[#436155] dark:text-[#9EC0B2]">
+              {t.settings.adhanModeTitle}
+            </span>
+            <div role="radiogroup" aria-label={t.settings.adhanModeTitle} className="grid grid-cols-1 sm:grid-cols-3 gap-2.5">
+              {(
+                [
+                  {
+                    id: 'adhan_full' as AdhanMode,
+                    label: t.settings.adhanModeFull,
+                    desc: t.settings.adhanModeFullDesc,
+                    icon: Volume2,
+                  },
+                  {
+                    id: 'adhan_notif' as AdhanMode,
+                    label: t.settings.adhanModeNotif,
+                    desc: t.settings.adhanModeNotifDesc,
+                    icon: Bell,
+                  },
+                  {
+                    id: 'adhan_off' as AdhanMode,
+                    label: t.settings.adhanModeOff,
+                    desc: t.settings.adhanModeOffDesc,
+                    icon: BellOff,
+                  },
+                ]
+              ).map((opt) => {
+                const selected = settings.adhan.mode === opt.id;
+                const IconComp = opt.icon;
+                return (
+                  <button
+                    key={opt.id}
+                    type="button"
+                    role="radio"
+                    aria-checked={selected}
+                    onClick={() => onSelectAdhanMode(opt.id)}
+                    className={`relative p-3.5 rounded-2xl border text-start flex flex-col justify-between gap-2 transition-colors ${
+                      selected
+                        ? 'bg-[#0B4F3A] text-white border-[#C59B38]'
+                        : 'bg-[#F8FAF7] dark:bg-[#113529] text-[#0A251C] dark:text-[#F2F7F4] border-[#DCE7E0] dark:border-[#1C4B3B] hover:border-[#0B4F3A]/60'
+                    }`}
+                  >
+                    <div className="flex items-center justify-between gap-2">
+                      <IconComp
+                        className={`w-4 h-4 shrink-0 ${
+                          selected ? 'text-[#E5C366]' : 'text-[#0B4F3A] dark:text-[#E5C366]'
+                        }`}
+                      />
+                      {selected && (
+                        <span className="w-5 h-5 rounded-full bg-[#C59B38] text-[#061A14] flex items-center justify-center shrink-0">
+                          <Check className="w-3 h-3 stroke-[2.5]" />
+                        </span>
+                      )}
+                    </div>
+                    <div className="space-y-0.5">
+                      <p className="text-xs sm:text-sm font-bold leading-snug">{opt.label}</p>
+                      <p
+                        className={`text-[11px] leading-snug ${
+                          selected ? 'text-white/80' : 'text-[#436155] dark:text-[#9EC0B2]'
+                        }`}
+                      >
+                        {opt.desc}
+                      </p>
+                    </div>
+                  </button>
+                );
+              })}
+            </div>
           </div>
 
           <div className="space-y-1.5">

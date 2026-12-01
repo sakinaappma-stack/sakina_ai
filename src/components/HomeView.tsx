@@ -185,13 +185,22 @@ export const HomeView: React.FC<HomeViewProps> = ({
             </div>
           </div>
 
-          <div className="space-y-1.5 max-w-2xl">
-            <h1 className="font-quran text-4xl sm:text-5xl lg:text-6xl font-bold tracking-tight text-white">
-              {t.appName}
-            </h1>
-            <p className="text-base sm:text-lg text-[#E5C366] font-medium">
-              {t.subtitle}
-            </p>
+          <div className="flex items-center gap-3.5 sm:gap-5 max-w-2xl">
+            <div className="w-16 h-16 sm:w-20 sm:h-20 rounded-full overflow-hidden shrink-0 bg-[#014938] ring-2 ring-[#C59B38]/75 shadow-lg">
+              <img
+                src="/assets/aistudio/IMG-20261201-WA9489_a19faad3.jpg"
+                alt={t.appName}
+                className="w-full h-full object-cover scale-[1.03]"
+              />
+            </div>
+            <div className="space-y-1">
+              <h1 className="font-quran text-4xl sm:text-5xl lg:text-6xl font-bold tracking-tight text-white">
+                {t.appName}
+              </h1>
+              <p className="text-base sm:text-lg text-[#E5C366] font-medium">
+                {t.subtitle}
+              </p>
+            </div>
           </div>
 
           {gpsError && (

@@ -4,7 +4,7 @@ import fs from 'fs';
 import path from 'path';
 import { fileURLToPath } from 'url';
 import dotenv from 'dotenv';
-import { GoogleGenAI, LiveServerMessage, Modality } from '@google/genai';
+import { GoogleGenAI, LiveServerMessage, Modality, ThinkingLevel } from '@google/genai';
 import { Country, City } from 'country-state-city';
 import { createRequire } from 'module';
 import type * as WebPushType from 'web-push';
@@ -25,24 +25,42 @@ const __dirname = path.dirname(__filename);
 
 const PORT = Number(process.env.PORT) || 3000;
 
-const ai = new GoogleGenAI({
-  apiKey: process.env.GEMINI_API_KEY,
-  httpOptions: {
-    headers: {
-      'User-Agent': 'aistudio-build',
-    },
-  },
-});
+let cachedAiKey = '';
+let cachedAiClient: GoogleGenAI | null = null;
+let cachedLiveClient: GoogleGenAI | null = null;
 
-const liveAi = new GoogleGenAI({
-  apiKey: process.env.GEMINI_API_KEY,
-  apiVersion: 'v1beta',
-  httpOptions: {
-    headers: {
-      'User-Agent': 'aistudio-build',
-    },
-  },
-});
+function getAiClient(): GoogleGenAI {
+  const apiKey = process.env.GEMINI_API_KEY?.trim() || '';
+  if (!apiKey) {
+    throw new Error('GEMINI_API_KEY is not configured in environment secrets.');
+  }
+  if (!cachedAiClient || cachedAiKey !== apiKey) {
+    cachedAiKey = apiKey;
+    cachedAiClient = new GoogleGenAI({
+      apiKey,
+      httpOptions: {
+        headers: {
+          'User-Agent': 'aistudio-build',
+        },
+      },
+    });
+    cachedLiveClient = new GoogleGenAI({
+      apiKey,
+      apiVersion: 'v1beta',
+      httpOptions: {
+        headers: {
+          'User-Agent': 'aistudio-build',
+        },
+      },
+    });
+  }
+  return cachedAiClient;
+}
+
+function getLiveAiClient(): GoogleGenAI {
+  getAiClient();
+  return cachedLiveClient!;
+}
 
 type Lang = string;
 
@@ -916,57 +934,126 @@ out center 40;
     }
   });
 
-  // 6. Open-ended Sakina AI companion endpoint (supports Moroccan Darija & all languages)
+  function buildSakinaChatRequest(
+    body: unknown
+  ):
+    | { ok: false; error: string; status: number }
+    | {
+        ok: true;
+        contents: Array<{ role: 'user' | 'model'; parts: Array<{ text: string }> }>;
+        systemInstruction: string;
+      } {
+    const raw = (body && typeof body === 'object' ? body : {}) as {
+      messages?: Array<{ role?: unknown; text?: unknown }>;
+      lang?: Lang;
+      darijaMode?: unknown;
+      cityName?: unknown;
+      countryName?: unknown;
+    };
+
+    if (!Array.isArray(raw.messages) || raw.messages.length === 0) {
+      return { ok: false, error: 'Messages array is required', status: 400 };
+    }
+
+    const validMessages = raw.messages
+      .slice(-40)
+      .filter(
+        (m) =>
+          m &&
+          (m.role === 'user' || m.role === 'assistant') &&
+          typeof m.text === 'string' &&
+          m.text.trim().length > 0
+      )
+      .map((m) => ({
+        role: m.role === 'assistant' ? ('model' as const) : ('user' as const),
+        parts: [{ text: String(m.text).slice(0, 12000) }],
+      }));
+
+    if (validMessages.length === 0) {
+      return { ok: false, error: 'At least one non-empty message is required', status: 400 };
+    }
+
+    const lang = normalizeWorldLang(raw.lang, 'ar');
+    const darijaMode = raw.darijaMode !== false;
+    const cityName = typeof raw.cityName === 'string' ? raw.cityName.trim().slice(0, 120) : '';
+    const countryName =
+      typeof raw.countryName === 'string' ? raw.countryName.trim().slice(0, 120) : '';
+
+    const targetLanguage = resolveAiLanguageLabel(lang, darijaMode);
+    const locationContext =
+      cityName && countryName ? `The user is currently located in ${cityName}, ${countryName}.` : '';
+
+    const systemInstruction = `You are "السكينة AI" (Sakina AI), an intelligent, warm, open-minded, and deeply helpful assistant and spiritual companion.
+You can answer ANY question the user asks freely and thoroughly—whether about daily life, technology, study, work, health tips, relationships, cooking, history, advice, emotional calm, Quran, Hadith, or Islamic guidance. Never refuse general everyday questions; be genuinely helpful on every topic while keeping a respectful, serene tone.
+Language instruction: Respond in ${targetLanguage}. If the user writes or speaks in Moroccan Darija (الدارجة المغربية), always respond naturally in Moroccan Darija using clear Arabic script (with gentle warmth like خويا/أختي where fitting). If the user asks in another language (French, English, etc.), respond in that language.
+${locationContext}
+Keep your answers clear, practical, conversational, and easy to read (avoid cluttered markdown symbols like asterisks or complex tables).`;
+
+    return { ok: true, contents: validMessages, systemInstruction };
+  }
+
+  function extractReadableGeminiError(err: unknown): string {
+    const raw = err instanceof Error ? err.message : String(err || 'AI service error');
+    try {
+      const parsed = JSON.parse(raw) as { error?: { message?: string } };
+      if (parsed?.error?.message) {
+        try {
+          const inner = JSON.parse(parsed.error.message) as { error?: { message?: string } };
+          if (inner?.error?.message) return inner.error.message;
+        } catch {
+          return parsed.error.message;
+        }
+      }
+    } catch {
+      // keep raw
+    }
+    return raw;
+  }
+
+  function isTransientUpstreamError(err: unknown): boolean {
+    const msg = err instanceof Error ? err.message : String(err || '');
+    return /\b(503|UNAVAILABLE|overloaded|try again)\b/i.test(msg);
+  }
+
+  // 6. Open-ended Sakina AI companion endpoints (unary JSON + SSE streaming)
   app.post('/api/ai/chat', async (req, res) => {
     try {
-      const {
-        messages,
-        lang = 'ar',
-        darijaMode = true,
-        cityName = '',
-        countryName = '',
-      } = req.body as {
-        messages?: Array<{ role: 'user' | 'assistant'; text: string }>;
-        lang?: Lang;
-        darijaMode?: boolean;
-        cityName?: string;
-        countryName?: string;
-      };
-
-      if (!Array.isArray(messages) || messages.length === 0) {
-        res.status(400).json({ error: 'Messages array is required' });
-        return;
-      }
-
-      if (!process.env.GEMINI_API_KEY) {
+      if (!process.env.GEMINI_API_KEY?.trim()) {
         res.status(503).json({
           error: 'GEMINI_API_KEY is not configured in environment secrets.',
         });
         return;
       }
 
-      const targetLanguage = resolveAiLanguageLabel(normalizeWorldLang(lang, 'ar'), darijaMode);
-      const locationContext =
-        cityName && countryName ? `The user is currently located in ${cityName}, ${countryName}.` : '';
+      const built = buildSakinaChatRequest(req.body);
+      if (built.ok === false) {
+        res.status(built.status).json({ error: built.error });
+        return;
+      }
 
-      const systemInstruction = `You are "السكينة AI" (Sakina AI), an intelligent, warm, open-minded, and deeply helpful assistant and spiritual companion.
-You can answer ANY question the user asks freely and thoroughly—whether about daily life, technology, study, work, health tips, relationships, cooking, history, advice, emotional calm, Quran, Hadith, or Islamic guidance. Never refuse general everyday questions; be genuinely helpful on every topic while keeping a respectful, serene tone.
-Language instruction: Respond in ${targetLanguage}. If the user writes or speaks in Moroccan Darija (الدارجة المغربية), always respond naturally in Moroccan Darija using clear Arabic script (with gentle warmth like خويا/أختي where fitting). If the user asks in another language (French, English, etc.), respond in that language.
-${locationContext}
-Keep your answers clear, practical, conversational, and easy to listen to when read aloud by voice synthesis (avoid cluttered markdown symbols like asterisks or complex tables).`;
-
-      const contents = messages.map((m) => ({
-        role: m.role === 'assistant' ? 'model' : 'user',
-        parts: [{ text: String(m.text || '') }],
-      }));
-
-      const response = await ai.models.generateContent({
-        model: 'gemini-4-hydrogen',
-        contents,
-        config: {
-          systemInstruction,
-        },
-      });
+      const ai = getAiClient();
+      let response;
+      try {
+        response = await ai.models.generateContent({
+          model: 'gemini-4-hydrogen',
+          contents: built.contents,
+          config: {
+            systemInstruction: built.systemInstruction,
+            thinkingConfig: { thinkingLevel: ThinkingLevel.LOW },
+          },
+        });
+      } catch (firstErr) {
+        if (!isTransientUpstreamError(firstErr)) throw firstErr;
+        await new Promise((r) => setTimeout(r, 650));
+        response = await ai.models.generateContent({
+          model: 'gemini-4-hydrogen',
+          contents: built.contents,
+          config: {
+            systemInstruction: built.systemInstruction,
+            thinkingConfig: { thinkingLevel: ThinkingLevel.LOW },
+          },
+        });
+      }
 
       const reply = response.text?.trim();
       if (!reply) {
@@ -976,8 +1063,87 @@ Keep your answers clear, practical, conversational, and easy to listen to when r
       res.json({ reply });
     } catch (error) {
       console.error('Sakina AI error:', error);
-      const message = error instanceof Error ? error.message : 'AI service error';
-      res.status(500).json({ error: message });
+      res.status(500).json({ error: extractReadableGeminiError(error) });
+    }
+  });
+
+  app.post('/api/ai/chat/stream', async (req, res) => {
+    if (!process.env.GEMINI_API_KEY?.trim()) {
+      res.status(503).json({
+        error: 'GEMINI_API_KEY is not configured in environment secrets.',
+      });
+      return;
+    }
+
+    const built = buildSakinaChatRequest(req.body);
+    if (built.ok === false) {
+      res.status(built.status).json({ error: built.error });
+      return;
+    }
+
+    let clientClosed = false;
+    res.on('close', () => {
+      if (!res.writableEnded) {
+        clientClosed = true;
+      }
+    });
+
+    try {
+      res.setHeader('Content-Type', 'text/event-stream; charset=utf-8');
+      res.setHeader('Cache-Control', 'no-cache, no-transform');
+      res.setHeader('Connection', 'keep-alive');
+      res.flushHeaders?.();
+
+      const ai = getAiClient();
+      const openStream = () =>
+        ai.models.generateContentStream({
+          model: 'gemini-4-hydrogen',
+          contents: built.contents,
+          config: {
+            systemInstruction: built.systemInstruction,
+            thinkingConfig: { thinkingLevel: ThinkingLevel.LOW },
+          },
+        });
+
+      let emittedText = false;
+      for (let attempt = 0; attempt < 2; attempt++) {
+        try {
+          const stream = await openStream();
+          for await (const chunk of stream) {
+            if (clientClosed) break;
+            const text = chunk.text;
+            if (text) {
+              emittedText = true;
+              res.write(`data: ${JSON.stringify({ chunk: text })}\n\n`);
+            }
+          }
+          break;
+        } catch (err) {
+          if (attempt === 0 && !emittedText && !clientClosed && isTransientUpstreamError(err)) {
+            await new Promise((r) => setTimeout(r, 650));
+            continue;
+          }
+          throw err;
+        }
+      }
+
+      if (!clientClosed) {
+        if (!emittedText) {
+          res.write(`data: ${JSON.stringify({ error: 'Empty response from Gemini model' })}\n\n`);
+        } else {
+          res.write(`data: ${JSON.stringify({ done: true })}\n\n`);
+        }
+        res.end();
+      }
+    } catch (error) {
+      console.error('Sakina AI stream error:', error);
+      const message = extractReadableGeminiError(error);
+      if (!res.headersSent) {
+        res.status(500).json({ error: message });
+      } else if (!clientClosed) {
+        res.write(`data: ${JSON.stringify({ error: message })}\n\n`);
+        res.end();
+      }
     }
   });
 
@@ -1277,17 +1443,24 @@ Keep your answers clear, practical, conversational, and easy to listen to when r
     const cityName = reqUrl.searchParams.get('city') || '';
     const countryName = reqUrl.searchParams.get('country') || '';
 
-    if (!process.env.GEMINI_API_KEY) {
+    if (!process.env.GEMINI_API_KEY?.trim()) {
       if (clientWs.readyState === WebSocket.OPEN) {
-        clientWs.send(JSON.stringify({ type: 'error', message: 'GEMINI_API_KEY is not configured.' }));
+        clientWs.send(
+          JSON.stringify({
+            type: 'error',
+            message: 'GEMINI_API_KEY is not configured in environment secrets.',
+          })
+        );
         clientWs.close();
       }
       return;
     }
 
+    const safeCity = cityName.trim().slice(0, 120);
+    const safeCountry = countryName.trim().slice(0, 120);
     const targetLanguage = resolveAiLanguageLabel(lang, darijaMode);
     const locationContext =
-      cityName && countryName ? `The user is currently located in ${cityName}, ${countryName}.` : '';
+      safeCity && safeCountry ? `The user is currently located in ${safeCity}, ${safeCountry}.` : '';
 
     const systemInstruction = `You are "السكينة AI" (Sakina AI), a warm, intelligent, calm spiritual and everyday voice companion.
 Respond directly in natural spoken voice like a close, helpful friend sending a WhatsApp voice reply—concise, clear, and comforting.
@@ -1297,8 +1470,8 @@ Answer any question the user asks freely (daily life, advice, emotional calm, Qu
 
     let closed = false;
     let turnActive = false;
-    const sessionPromise = liveAi.live
-      .connect({
+    const sessionPromise = getLiveAiClient()
+      .live.connect({
         model: 'gemini-3.8-live',
         config: {
           responseModalities: [Modality.AUDIO],
@@ -1351,6 +1524,17 @@ Answer any question the user asks freely (daily life, advice, emotional calm, Qu
           },
         },
       })
+      .then((session) => {
+        if (closed) {
+          try {
+            session.close();
+          } catch {
+            // ignore
+          }
+          return null;
+        }
+        return session;
+      })
       .catch((err: unknown) => {
         console.error('Gemini Live connect failed:', err);
         if (!closed && clientWs.readyState === WebSocket.OPEN) {
@@ -1362,9 +1546,9 @@ Answer any question the user asks freely (daily life, advice, emotional calm, Qu
       });
 
     clientWs.on('message', (rawData) => {
-      let msg: { type?: string; audio?: string };
+      let msg: { type?: unknown; audio?: unknown };
       try {
-        msg = JSON.parse(rawData.toString()) as { type?: string; audio?: string };
+        msg = JSON.parse(rawData.toString()) as { type?: unknown; audio?: unknown };
       } catch {
         return;
       }
@@ -1377,7 +1561,7 @@ Answer any question the user asks freely (daily life, advice, emotional calm, Qu
               turnActive = true;
               session.sendRealtimeInput({ activityStart: {} });
             }
-          } else if (msg.type === 'audio' && msg.audio) {
+          } else if (msg.type === 'audio' && typeof msg.audio === 'string' && msg.audio.length > 0) {
             if (!turnActive) {
               turnActive = true;
               session.sendRealtimeInput({ activityStart: {} });
@@ -1398,6 +1582,10 @@ Answer any question the user asks freely (daily life, advice, emotional calm, Qu
           }
         }
       });
+    });
+
+    clientWs.on('error', () => {
+      closed = true;
     });
 
     clientWs.on('close', () => {

@@ -34,7 +34,10 @@ export type SakinaAiVoice = 'woman' | 'man';
 
 export type AdhanPrayerKey = 'fajr' | 'dhuhr' | 'asr' | 'maghrib' | 'isha';
 
+export type AdhanMode = 'adhan_full' | 'adhan_notif' | 'adhan_off';
+
 export interface AdhanSettings {
+  mode: AdhanMode;
   muezzin: MuezzinId;
   enabledPrayers: Record<AdhanPrayerKey, boolean>;
   preAdhanAlert10Min: boolean;

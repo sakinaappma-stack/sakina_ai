@@ -1,6 +1,7 @@
 import { useEffect, useMemo, useRef, useState } from 'react';
 import { Bell, VolumeX } from 'lucide-react';
 import type {
+  AdhanMode,
   AdhanPrayerKey,
   AppSettings,
   CityItem,
@@ -23,6 +24,7 @@ import {
 import {
   type Stored30DayCalendar,
   cacheSelectedAdhanAudio,
+  cancelAllAdhanNotificationsInSw,
   fetchAndCache30DayCalendar,
   getOfflinePlayableAdhanUrl,
   isAdhanAudioCached as checkIsAdhanAudioCached,
@@ -52,6 +54,14 @@ import { OfflineIndicator } from './components/PWAControls';
 const STORAGE_KEY = 'sakina_ai_settings_v2';
 const SAVED_CITY_STORAGE_KEY = 'sakina_selected_city_v1';
 const TEST_ADHAN_STORAGE_KEY = 'sakina_test_adhan_target_v1';
+const ADHAN_MODE_STORAGE_KEY = 'sakina_adhan_mode_v1';
+
+function normalizeAdhanMode(value: unknown): AdhanMode {
+  if (value === 'adhan_notif' || value === 'adhan_off' || value === 'adhan_full') {
+    return value;
+  }
+  return 'adhan_full';
+}
 
 interface AladhanTimings {
   dateKey: string;
@@ -81,6 +91,7 @@ const DEFAULT_SETTINGS: AppSettings = {
   reciterId: 'alafasy',
   aiVoice: 'woman',
   adhan: {
+    mode: 'adhan_full',
     muezzin: 'moroccan',
     enabledPrayers: {
       fajr: true,
@@ -97,6 +108,7 @@ function loadInitialSettings(): AppSettings {
   try {
     const raw = localStorage.getItem(STORAGE_KEY);
     const savedCityRaw = localStorage.getItem(SAVED_CITY_STORAGE_KEY);
+    const savedModeRaw = localStorage.getItem(ADHAN_MODE_STORAGE_KEY);
     const parsed = raw ? JSON.parse(raw) : {};
     const savedCity = savedCityRaw ? JSON.parse(savedCityRaw) : null;
 
@@ -122,6 +134,7 @@ function loadInitialSettings(): AppSettings {
       adhan: {
         ...DEFAULT_SETTINGS.adhan,
         ...(parsed.adhan || {}),
+        mode: normalizeAdhanMode(parsed.adhan?.mode ?? savedModeRaw),
         muezzin: normalizeMuezzinId(parsed.adhan?.muezzin),
         enabledPrayers: {
           ...DEFAULT_SETTINGS.adhan.enabledPrayers,
@@ -308,6 +321,7 @@ export default function App() {
     }
     try {
       localStorage.setItem(STORAGE_KEY, JSON.stringify(settings));
+      localStorage.setItem(ADHAN_MODE_STORAGE_KEY, settings.adhan.mode);
       localStorage.setItem(
         SAVED_CITY_STORAGE_KEY,
         JSON.stringify({
@@ -655,6 +669,10 @@ export default function App() {
   };
 
   const handleScheduleTestAdhan2Min = async () => {
+    if (settings.adhan.mode === 'adhan_off') {
+      return;
+    }
+
     // 1. Ensure notification permission is requested on user gesture so alert works even when app is closed
     if (typeof Notification !== 'undefined' && Notification.permission === 'default') {
       try {
@@ -666,7 +684,7 @@ export default function App() {
     }
 
     // 2. Prime Moroccan Adhan audio element silently on user click to unlock mobile autoplay after 2 min
-    if (!isAdhanPlaying) {
+    if (settings.adhan.mode === 'adhan_full' && !isAdhanPlaying) {
       try {
         const resolved = await getOfflinePlayableAdhanUrl('moroccan');
         if (!adhanAudioRef.current) {
@@ -691,12 +709,13 @@ export default function App() {
       }
     }
 
-    // 3. Schedule both Web Push (server) + Service Worker TimestampTrigger + in-app exact timer for 120s
+    // 3. Schedule Service Worker TimestampTrigger + in-app exact timer for 120s
     const { targetMs, tag } = await scheduleTestAdhanIn2Min({
       cityName: settings.cityName,
       language: settings.language,
       muezzin: 'moroccan',
       delaySeconds: 120,
+      adhanMode: settings.adhan.mode,
     });
 
     testAdhanTagRef.current = tag;
@@ -718,6 +737,38 @@ export default function App() {
     }
   };
 
+  const handleSelectAdhanMode = async (mode: AdhanMode) => {
+    setSettings((prev) => ({
+      ...prev,
+      adhan: {
+        ...prev.adhan,
+        mode,
+      },
+    }));
+    try {
+      localStorage.setItem(ADHAN_MODE_STORAGE_KEY, mode);
+    } catch {
+      // ignore storage failure
+    }
+
+    if (mode === 'adhan_off') {
+      stopAdhanAudio();
+      setActiveAlertBanner(null);
+      handleCancelTestAdhan();
+      await cancelAllAdhanNotificationsInSw();
+      return;
+    }
+
+    if (typeof Notification !== 'undefined' && Notification.permission === 'default') {
+      try {
+        const perm = await Notification.requestPermission();
+        setNotificationPermission(perm);
+      } catch {
+        // ignore permission prompt error
+      }
+    }
+  };
+
   const handleDismissNotificationPrompt = () => {
     setNotificationPromptDismissed(true);
     try {
@@ -727,23 +778,49 @@ export default function App() {
     }
   };
 
-  const latestNotificationMetaRef = useRef({ t, cityName: settings.cityName });
-  latestNotificationMetaRef.current = { t, cityName: settings.cityName };
+  const latestNotificationMetaRef = useRef({
+    t,
+    cityName: settings.cityName,
+    adhanMode: settings.adhan.mode,
+  });
+  latestNotificationMetaRef.current = {
+    t,
+    cityName: settings.cityName,
+    adhanMode: settings.adhan.mode,
+  };
 
   const triggerTestAdhanRef = useRef<(tag?: string) => void>(() => {});
   triggerTestAdhanRef.current = (tagOverride?: string) => {
     const meta = latestNotificationMetaRef.current;
-    const isArabic = settings.language === 'ar' || settings.language === 'ur';
-    const bannerText = isArabic
-      ? `${meta.t.home.adhanRingingPrefix} (الأذان المغربي) - ${meta.cityName}`
-      : `${meta.t.home.adhanRingingPrefix} (Moroccan Adhan) - ${meta.cityName}`;
-
     setTestAdhanTargetMs(null);
     try {
       localStorage.removeItem(TEST_ADHAN_STORAGE_KEY);
     } catch {
       // ignore
     }
+
+    if (meta.adhanMode === 'adhan_off') {
+      return;
+    }
+
+    if (meta.adhanMode === 'adhan_notif') {
+      const notifBody = `${meta.t.home.adhanNotifPrefix} ${meta.t.prayers.maghrib} - ${meta.cityName}`;
+      void showPrayerNotificationViaSw({
+        title: meta.t.appName,
+        body: notifBody,
+        prayerKey: 'test',
+        cityName: meta.cityName,
+        alertType: 'notif-only',
+        silent: true,
+        tag: tagOverride || testAdhanTagRef.current || `test-notif-${Date.now()}`,
+      });
+      return;
+    }
+
+    const isArabic = settings.language === 'ar' || settings.language === 'ur';
+    const bannerText = isArabic
+      ? `${meta.t.home.adhanRingingPrefix} (الأذان المغربي) - ${meta.cityName}`
+      : `${meta.t.home.adhanRingingPrefix} (Moroccan Adhan) - ${meta.cityName}`;
 
     void playAdhanAudio(bannerText, 'moroccan');
     void showPrayerNotificationViaSw({
@@ -813,6 +890,7 @@ export default function App() {
     const onSwMessage = (event: MessageEvent) => {
       if (event.data?.type === 'PLAY_ADHAN') {
         const meta = latestNotificationMetaRef.current;
+        if (meta.adhanMode === 'adhan_off') return;
         const pKey = (event.data.prayerKey as AdhanPrayerKey | 'test') || 'fajr';
         const mId = (event.data.muezzin as MuezzinId | undefined) || undefined;
         const cName = event.data.cityName || meta.cityName;
@@ -862,6 +940,8 @@ export default function App() {
 
   // Monitor exact prayer time & 10-minute pre-Adhan alert
   useEffect(() => {
+    if (settings.adhan.mode === 'adhan_off') return;
+
     const todayKey = now.toISOString().slice(0, 10);
 
     for (const item of prayerComputation.schedule) {
@@ -874,6 +954,7 @@ export default function App() {
       const uniqueKey = `${todayKey}-${prayerKey}`;
 
       if (
+        settings.adhan.mode === 'adhan_full' &&
         settings.adhan.preAdhanAlert10Min &&
         diffSec <= 600 &&
         diffSec >= 596 &&
@@ -895,12 +976,28 @@ export default function App() {
 
       if (diffSec <= 0 && diffSec >= -2 && firedAdhanRef.current !== uniqueKey) {
         firedAdhanRef.current = uniqueKey;
+
+        if (settings.adhan.mode === 'adhan_notif') {
+          const notifText = `${t.home.adhanNotifPrefix} ${t.prayers[prayerKey]}`;
+          void showPrayerNotificationViaSw({
+            title: t.appName,
+            body: notifText,
+            prayerKey,
+            cityName: settings.cityName,
+            alertType: 'notif-only',
+            silent: true,
+            tag: `notif-${uniqueKey}`,
+          });
+          continue;
+        }
+
         const adhanText = `${t.home.adhanRingingPrefix} ${t.prayers[prayerKey]} - ${settings.cityName}`;
         void playAdhanAudio(adhanText);
         void showPrayerNotificationViaSw({
           title: t.appName,
           body: adhanText,
           prayerKey,
+          muezzin: settings.adhan.muezzin,
           cityName: settings.cityName,
           alertType: 'adhan',
           tag: `adhan-${uniqueKey}`,
@@ -913,6 +1010,7 @@ export default function App() {
     settings.adhan,
     settings.cityName,
     t.appName,
+    t.home.adhanNotifPrefix,
     t.home.adhanRingingPrefix,
     t.home.preAlert10MinPrefix,
     t.prayers,
@@ -1175,7 +1273,7 @@ export default function App() {
             openCityPickerSignal={openCityPickerSignal}
             isAdhanPlaying={isAdhanPlaying}
             notificationPermission={notificationPermission}
-            notificationPromptDismissed={notificationPromptDismissed}
+            notificationPromptDismissed={notificationPromptDismissed || settings.adhan.mode === 'adhan_off'}
             onRequestNotificationPermission={() => void handleRequestNotificationPermission()}
             onDismissNotificationPrompt={handleDismissNotificationPrompt}
             onToggleTestAdhan={toggleAdhanPreview}
@@ -1249,11 +1347,19 @@ export default function App() {
                 : null
             }
             onRequestNotificationPermission={() => void handleRequestNotificationPermission()}
+            onSelectAdhanMode={(mode) => void handleSelectAdhanMode(mode)}
             onToggleAdhanPreview={toggleAdhanPreview}
             onScheduleTestAdhan2Min={() => void handleScheduleTestAdhan2Min()}
             onCancelTestAdhan={handleCancelTestAdhan}
             onUpdateSettings={handleUpdateSettings}
-            onResetDefaults={() => setSettings(DEFAULT_SETTINGS)}
+            onResetDefaults={() => {
+              setSettings(DEFAULT_SETTINGS);
+              try {
+                localStorage.setItem(ADHAN_MODE_STORAGE_KEY, DEFAULT_SETTINGS.adhan.mode);
+              } catch {
+                // ignore
+              }
+            }}
             t={t}
           />
         )}

@@ -46,6 +46,7 @@ interface ScheduleTestAdhanPayload {
   cityName: string;
   language: string;
   muezzin: string;
+  adhanMode?: 'adhan_full' | 'adhan_notif' | 'adhan_off';
   tag: string;
 }
 
@@ -58,9 +59,10 @@ interface SwMessageEvent extends Event {
 
 interface SwRegistration {
   showNotification: (title: string, options?: Record<string, unknown>) => Promise<void>;
-  getNotifications: (filter?: { tag?: string }) => Promise<SwNotification[]>;
+  getNotifications: (filter?: { tag?: string; includeTriggered?: boolean }) => Promise<SwNotification[]>;
   periodicSync?: {
     register: (tag: string, options: { minInterval: number }) => Promise<void>;
+    unregister?: (tag: string) => Promise<void>;
   };
 }
 
@@ -85,6 +87,8 @@ interface StoredPrayerDay {
 }
 
 interface StoredNotificationConfig {
+  adhanMode?: 'adhan_full' | 'adhan_notif' | 'adhan_off';
+  muezzin?: string;
   cityName: string;
   language: string;
   enabledPrayers: Record<'fajr' | 'dhuhr' | 'asr' | 'maghrib' | 'isha', boolean>;
@@ -216,8 +220,48 @@ const PRAYER_LABELS_EN: Record<'fajr' | 'dhuhr' | 'asr' | 'maghrib' | 'isha', st
   isha: 'Isha',
 };
 
+async function clearAllScheduledAndShownNotifications() {
+  try {
+    let existing: SwNotification[] = [];
+    try {
+      existing = await sw.registration.getNotifications({ includeTriggered: true });
+    } catch {
+      existing = await sw.registration.getNotifications();
+    }
+    for (const n of existing) {
+      n.close();
+    }
+  } catch {
+    // ignore
+  }
+}
+
+async function cancelAllNotificationsCompletely() {
+  await idbSet('notificationConfig', {
+    adhanMode: 'adhan_off',
+    schedule30Days: [],
+  });
+  await clearAllScheduledAndShownNotifications();
+  try {
+    if (sw.registration.periodicSync?.unregister) {
+      await sw.registration.periodicSync.unregister('sakina-prayer-check');
+    }
+  } catch {
+    // ignore
+  }
+}
+
 async function scheduleLocalTriggerNotifications(config: StoredNotificationConfig) {
   await idbSet('notificationConfig', config);
+
+  if (config.adhanMode === 'adhan_off') {
+    await clearAllScheduledAndShownNotifications();
+    return;
+  }
+
+  const mode = config.adhanMode === 'adhan_notif' ? 'adhan_notif' : 'adhan_full';
+  const muezzin = config.muezzin || 'moroccan';
+  const isSilentNotifOnly = mode === 'adhan_notif';
 
   const TriggerCtor = (globalThis as unknown as { TimestampTrigger?: new (ts: number) => unknown })
     .TimestampTrigger;
@@ -231,16 +275,7 @@ async function scheduleLocalTriggerNotifications(config: StoredNotificationConfi
   ];
 
   if (TriggerCtor && typeof sw.registration.showNotification === 'function') {
-    try {
-      const existing = await sw.registration.getNotifications();
-      for (const n of existing) {
-        if (n.data?.prayerKey) {
-          n.close();
-        }
-      }
-    } catch {
-      // ignore
-    }
+    await clearAllScheduledAndShownNotifications();
 
     const horizonMs = nowMs + 48 * 60 * 60 * 1000;
     const isArabic = config.language === 'ar' || config.language === 'ur';
@@ -253,7 +288,11 @@ async function scheduleLocalTriggerNotifications(config: StoredNotificationConfi
           continue;
         }
         const pName = isArabic ? PRAYER_LABELS_AR[pKey] : PRAYER_LABELS_EN[pKey];
-        const body = isArabic
+        const body = isSilentNotifOnly
+          ? isArabic
+            ? `حان الآن وقت ${pName}`
+            : `It is now time for ${pName}`
+          : isArabic
           ? `حان الآن وقت صلاة ${pName} - ${config.cityName}`
           : `Time for ${pName} prayer - ${config.cityName}`;
 
@@ -264,21 +303,27 @@ async function scheduleLocalTriggerNotifications(config: StoredNotificationConfi
             badge: '/pwa-192x192.png',
             tag: `adhan-${day.dateKey}-${pKey}`,
             renotify: true,
-            requireInteraction: true,
-            vibrate: [300, 150, 300],
+            requireInteraction: !isSilentNotifOnly,
+            silent: isSilentNotifOnly,
+            ...(isSilentNotifOnly ? {} : { vibrate: [300, 150, 300] }),
             showTrigger: new TriggerCtor(targetMs),
             data: {
-              url: `/?playAdhan=${pKey}`,
+              url: isSilentNotifOnly
+                ? '/'
+                : `/?playAdhan=${pKey}&muezzin=${encodeURIComponent(
+                    muezzin
+                  )}&city=${encodeURIComponent(config.cityName)}`,
               prayerKey: pKey,
+              muezzin: isSilentNotifOnly ? '' : muezzin,
               cityName: config.cityName,
-              alertType: 'adhan',
+              alertType: isSilentNotifOnly ? 'notif-only' : 'adhan',
             },
           });
         } catch {
           // TimestampTrigger unsupported in this browser runtime
         }
 
-        if (config.preAdhanAlert10Min) {
+        if (config.preAdhanAlert10Min && !isSilentNotifOnly) {
           const preMs = targetMs - 10 * 60 * 1000;
           if (preMs > nowMs + 5000) {
             const preBody = isArabic
@@ -320,8 +365,12 @@ async function scheduleLocalTriggerNotifications(config: StoredNotificationConfi
 
 async function checkOfflineDuePrayers() {
   const config = await idbGet<StoredNotificationConfig>('notificationConfig');
-  if (!config || !Array.isArray(config.schedule30Days)) return;
+  if (!config || config.adhanMode === 'adhan_off' || !Array.isArray(config.schedule30Days)) {
+    return;
+  }
 
+  const isSilentNotifOnly = config.adhanMode === 'adhan_notif';
+  const muezzin = config.muezzin || 'moroccan';
   const fired = (await idbGet<string[]>('firedKeys')) || [];
   const nowMs = Date.now();
   const prayerKeys: Array<'fajr' | 'dhuhr' | 'asr' | 'maghrib' | 'isha'> = [
@@ -346,7 +395,11 @@ async function checkOfflineDuePrayers() {
         fired.push(tag);
         changed = true;
         const pName = isArabic ? PRAYER_LABELS_AR[pKey] : PRAYER_LABELS_EN[pKey];
-        const body = isArabic
+        const body = isSilentNotifOnly
+          ? isArabic
+            ? `حان الآن وقت ${pName}`
+            : `It is now time for ${pName}`
+          : isArabic
           ? `حان الآن وقت صلاة ${pName} - ${config.cityName}`
           : `Time for ${pName} prayer - ${config.cityName}`;
 
@@ -356,13 +409,19 @@ async function checkOfflineDuePrayers() {
           badge: '/pwa-192x192.png',
           tag,
           renotify: true,
-          requireInteraction: true,
-          vibrate: [300, 150, 300],
+          requireInteraction: !isSilentNotifOnly,
+          silent: isSilentNotifOnly,
+          ...(isSilentNotifOnly ? {} : { vibrate: [300, 150, 300] }),
           data: {
-            url: `/?playAdhan=${pKey}`,
+            url: isSilentNotifOnly
+              ? '/'
+              : `/?playAdhan=${pKey}&muezzin=${encodeURIComponent(
+                  muezzin
+                )}&city=${encodeURIComponent(config.cityName)}`,
             prayerKey: pKey,
+            muezzin: isSilentNotifOnly ? '' : muezzin,
             cityName: config.cityName,
-            alertType: 'adhan',
+            alertType: isSilentNotifOnly ? 'notif-only' : 'adhan',
           },
         });
       }
@@ -375,12 +434,18 @@ async function checkOfflineDuePrayers() {
 }
 
 async function scheduleTestAdhanNotification(payload: ScheduleTestAdhanPayload) {
+  if (payload.adhanMode === 'adhan_off') return;
   const TriggerCtor = (globalThis as unknown as { TimestampTrigger?: new (ts: number) => unknown })
     .TimestampTrigger;
   if (!TriggerCtor || typeof sw.registration.showNotification !== 'function') return;
 
+  const isSilentNotifOnly = payload.adhanMode === 'adhan_notif';
   const isArabic = payload.language === 'ar' || payload.language === 'ur';
-  const body = isArabic
+  const body = isSilentNotifOnly
+    ? isArabic
+      ? 'حان الآن وقت الصلاة'
+      : 'It is now time for prayer'
+    : isArabic
     ? `حان الآن وقت أذان (الأذان المغربي) - ${payload.cityName}`
     : `Time for Adhan (Moroccan Adhan) - ${payload.cityName}`;
 
@@ -391,17 +456,20 @@ async function scheduleTestAdhanNotification(payload: ScheduleTestAdhanPayload) 
       badge: '/pwa-192x192.png',
       tag: payload.tag || `test-adhan-${payload.targetMs}`,
       renotify: true,
-      requireInteraction: true,
-      vibrate: [300, 150, 300],
+      requireInteraction: !isSilentNotifOnly,
+      silent: isSilentNotifOnly,
+      ...(isSilentNotifOnly ? {} : { vibrate: [300, 150, 300] }),
       showTrigger: new TriggerCtor(payload.targetMs),
       data: {
-        url: `/?playAdhan=test&muezzin=${encodeURIComponent(
-          payload.muezzin || 'moroccan'
-        )}&city=${encodeURIComponent(payload.cityName)}`,
+        url: isSilentNotifOnly
+          ? '/'
+          : `/?playAdhan=test&muezzin=${encodeURIComponent(
+              payload.muezzin || 'moroccan'
+            )}&city=${encodeURIComponent(payload.cityName)}`,
         prayerKey: 'test',
-        muezzin: payload.muezzin || 'moroccan',
+        muezzin: isSilentNotifOnly ? '' : payload.muezzin || 'moroccan',
         cityName: payload.cityName,
-        alertType: 'adhan',
+        alertType: isSilentNotifOnly ? 'notif-only' : 'adhan',
       },
     });
   } catch {
@@ -415,12 +483,16 @@ sw.addEventListener('message', (event: Event) => {
     sw.skipWaiting();
     return;
   }
+  if (msgEvent.data?.type === 'CANCEL_ALL_NOTIFICATIONS') {
+    void cancelAllNotificationsCompletely();
+    return;
+  }
   if (msgEvent.data?.type === 'SCHEDULE_PRAYERS' && msgEvent.data.payload) {
-    scheduleLocalTriggerNotifications(msgEvent.data.payload as StoredNotificationConfig);
+    void scheduleLocalTriggerNotifications(msgEvent.data.payload as StoredNotificationConfig);
     return;
   }
   if (msgEvent.data?.type === 'SCHEDULE_TEST_ADHAN' && msgEvent.data.payload) {
-    scheduleTestAdhanNotification(msgEvent.data.payload as ScheduleTestAdhanPayload);
+    void scheduleTestAdhanNotification(msgEvent.data.payload as ScheduleTestAdhanPayload);
   }
 });
 
@@ -455,26 +527,38 @@ sw.addEventListener('push', (event: Event) => {
     };
   }
 
-  const title = data.title || 'السكينة AI';
-  const muezzinQuery = data.muezzin ? `&muezzin=${encodeURIComponent(data.muezzin)}` : '';
-  const options: Record<string, unknown> = {
-    body: data.body || 'حان الآن وقت الصلاة',
-    icon: '/pwa-192x192.png',
-    badge: '/pwa-192x192.png',
-    tag: data.tag || `sakina-push-${Date.now()}`,
-    renotify: true,
-    requireInteraction: true,
-    vibrate: [300, 150, 300],
-    data: {
-      url: data.url || (data.prayerKey ? `/?playAdhan=${data.prayerKey}${muezzinQuery}` : '/'),
-      prayerKey: data.prayerKey || 'fajr',
-      muezzin: data.muezzin || '',
-      cityName: data.cityName || '',
-      alertType: data.alertType || 'adhan',
-    },
-  };
+  pushEvent.waitUntil(
+    (async () => {
+      const config = await idbGet<StoredNotificationConfig>('notificationConfig');
+      if (config?.adhanMode === 'adhan_off') {
+        return;
+      }
+      const isSilentNotifOnly = config?.adhanMode === 'adhan_notif' || data.alertType === 'notif-only';
+      const title = data.title || 'السكينة AI';
+      const muezzinQuery = data.muezzin ? `&muezzin=${encodeURIComponent(data.muezzin)}` : '';
+      const options: Record<string, unknown> = {
+        body: data.body || 'حان الآن وقت الصلاة',
+        icon: '/pwa-192x192.png',
+        badge: '/pwa-192x192.png',
+        tag: data.tag || `sakina-push-${Date.now()}`,
+        renotify: true,
+        requireInteraction: !isSilentNotifOnly,
+        silent: isSilentNotifOnly,
+        ...(isSilentNotifOnly ? {} : { vibrate: [300, 150, 300] }),
+        data: {
+          url: isSilentNotifOnly
+            ? '/'
+            : data.url || (data.prayerKey ? `/?playAdhan=${data.prayerKey}${muezzinQuery}` : '/'),
+          prayerKey: data.prayerKey || 'fajr',
+          muezzin: isSilentNotifOnly ? '' : data.muezzin || '',
+          cityName: data.cityName || '',
+          alertType: isSilentNotifOnly ? 'notif-only' : data.alertType || 'adhan',
+        },
+      };
 
-  pushEvent.waitUntil(sw.registration.showNotification(title, options));
+      await sw.registration.showNotification(title, options);
+    })()
+  );
 });
 
 sw.addEventListener('notificationclick', (event: Event) => {
@@ -486,12 +570,14 @@ sw.addEventListener('notificationclick', (event: Event) => {
   const muezzin = data.muezzin || '';
   const cityName = data.cityName || '';
   const alertType = data.alertType || 'adhan';
+  const shouldPlayAudio = alertType === 'adhan';
   const muezzinQuery = muezzin ? `&muezzin=${encodeURIComponent(muezzin)}` : '';
-  const targetUrl =
-    data.url ||
-    (alertType === 'adhan'
-      ? `/?playAdhan=${encodeURIComponent(prayerKey)}${muezzinQuery}&city=${encodeURIComponent(cityName)}`
-      : '/');
+  const targetUrl = shouldPlayAudio
+    ? data.url ||
+      `/?playAdhan=${encodeURIComponent(prayerKey)}${muezzinQuery}&city=${encodeURIComponent(
+        cityName
+      )}`
+    : '/';
 
   clickEvent.waitUntil(
     sw.clients
@@ -500,13 +586,15 @@ sw.addEventListener('notificationclick', (event: Event) => {
         for (const client of windowClients) {
           if (client.focus) {
             const focused = await client.focus();
-            focused.postMessage({
-              type: 'PLAY_ADHAN',
-              prayerKey,
-              muezzin,
-              cityName,
-              alertType,
-            });
+            if (shouldPlayAudio) {
+              focused.postMessage({
+                type: 'PLAY_ADHAN',
+                prayerKey,
+                muezzin,
+                cityName,
+                alertType,
+              });
+            }
             return;
           }
         }
