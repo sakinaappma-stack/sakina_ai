@@ -164,6 +164,7 @@ export const SakinaAiView: React.FC<SakinaAiViewProps> = ({
   const [playProgress, setPlayProgress] = useState<number>(0);
   const [darijaMode, setDarijaMode] = useState(true);
   const [error, setError] = useState<string | null>(null);
+  const [canRetryText, setCanRetryText] = useState(false);
 
   const bottomRef = useRef<HTMLDivElement | null>(null);
 
@@ -173,6 +174,7 @@ export const SakinaAiView: React.FC<SakinaAiViewProps> = ({
   const liveTurnActiveRef = useRef(false);
   const responseTimeoutRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   const chatAbortRef = useRef<AbortController | null>(null);
+  const retryableMessagesRef = useRef<ChatMessage[] | null>(null);
 
   const inputCtxRef = useRef<AudioContext | null>(null);
   const outputCtxRef = useRef<AudioContext | null>(null);
@@ -479,7 +481,9 @@ export const SakinaAiView: React.FC<SakinaAiViewProps> = ({
             liveConnectingPromiseRef.current = null;
             reject(new Error(errMsg));
           } else {
-            setError(`${t.ai.errorPrefix}${errMsg}`);
+            setError(
+              language === 'ar' ? 'تعذر الاتصال' : `${t.ai.errorPrefix}${errMsg}`
+            );
           }
           return;
         }
@@ -676,10 +680,14 @@ export const SakinaAiView: React.FC<SakinaAiViewProps> = ({
           sendLiveControl(ws, { type: 'activityEnd' });
         }
       })
-      .catch((err) => {
+      .catch(() => {
         clearResponseTimeout();
         setAiLiveResponding(false);
-        setError(`${t.ai.errorPrefix}${err instanceof Error ? err.message : 'Live voice error'}`);
+        setError(
+          language === 'ar'
+            ? 'تعذر الاتصال'
+            : `${t.ai.errorPrefix}Unable to connect`
+        );
       });
   };
 
@@ -749,11 +757,175 @@ export const SakinaAiView: React.FC<SakinaAiViewProps> = ({
     });
   };
 
+  const requestUnaryReply = async (
+    payloadMessages: Array<{ role: 'user' | 'assistant'; text: string }>,
+    signal: AbortSignal
+  ): Promise<string> => {
+    let lastError: Error = new Error('Connection failed');
+    for (let attempt = 0; attempt < 2; attempt++) {
+      try {
+        const res = await fetch('/api/ai/chat', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({
+            messages: payloadMessages,
+            lang: language,
+            darijaMode,
+            cityName,
+            countryName,
+          }),
+          signal,
+        });
+        const data = (await res.json().catch(() => ({}))) as {
+          reply?: string;
+          error?: string;
+        };
+        if (!res.ok || !data.reply?.trim()) {
+          throw new Error(data.error || `Request failed (${res.status})`);
+        }
+        return data.reply.trim();
+      } catch (err) {
+        if (err instanceof DOMException && err.name === 'AbortError') throw err;
+        lastError = err instanceof Error ? err : new Error('Connection failed');
+        if (attempt === 0) {
+          await new Promise((r) => setTimeout(r, 500));
+        }
+      }
+    }
+    throw lastError;
+  };
+
+  const executeTextRequest = async (conversation: ChatMessage[]) => {
+    setError(null);
+    setCanRetryText(false);
+    retryableMessagesRef.current = conversation;
+    setLoading(true);
+
+    chatAbortRef.current?.abort();
+    const controller = new AbortController();
+    chatAbortRef.current = controller;
+
+    try {
+      const payloadMessages = conversation
+        .filter((m) => Boolean(m.text))
+        .map((m) => ({
+          role: m.role,
+          text: String(m.text || ''),
+        }));
+
+      let bubbleCreated = false;
+      let fullReply = '';
+      const assistantId = `a-${Date.now()}`;
+
+      try {
+        const res = await fetch('/api/ai/chat/stream', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({
+            messages: payloadMessages,
+            lang: language,
+            darijaMode,
+            cityName,
+            countryName,
+          }),
+          signal: controller.signal,
+        });
+
+        const contentType = res.headers.get('content-type') || '';
+        if (!res.ok || !contentType.includes('text/event-stream') || !res.body) {
+          const errJson = (await res.json().catch(() => ({}))) as { error?: string };
+          throw new Error(errJson.error || `Request failed (${res.status})`);
+        }
+
+        const reader = res.body.getReader();
+        const decoder = new TextDecoder();
+        let sseBuffer = '';
+
+        while (true) {
+          const { done, value } = await reader.read();
+          if (done) break;
+          sseBuffer += decoder.decode(value, { stream: true });
+
+          let newlineIdx = sseBuffer.indexOf('\n');
+          while (newlineIdx !== -1) {
+            const rawLine = sseBuffer.slice(0, newlineIdx).trim();
+            sseBuffer = sseBuffer.slice(newlineIdx + 1);
+
+            if (rawLine.startsWith('data:')) {
+              const jsonStr = rawLine.slice(5).trim();
+              if (jsonStr) {
+                const evt = JSON.parse(jsonStr) as {
+                  chunk?: string;
+                  done?: boolean;
+                  error?: string;
+                };
+                if (evt.error) {
+                  throw new Error(evt.error);
+                }
+                if (evt.chunk) {
+                  fullReply += evt.chunk;
+                  if (!bubbleCreated) {
+                    bubbleCreated = true;
+                    setLoading(false);
+                    setMessages((prev) => [
+                      ...prev,
+                      { id: assistantId, role: 'assistant', text: fullReply },
+                    ]);
+                  } else {
+                    setMessages((prev) =>
+                      prev.map((m) => (m.id === assistantId ? { ...m, text: fullReply } : m))
+                    );
+                  }
+                }
+              }
+            }
+            newlineIdx = sseBuffer.indexOf('\n');
+          }
+        }
+
+        if (!fullReply.trim()) {
+          throw new Error('Empty response from Gemini model');
+        }
+      } catch (streamErr) {
+        if (streamErr instanceof DOMException && streamErr.name === 'AbortError') {
+          throw streamErr;
+        }
+        if (bubbleCreated) {
+          throw streamErr;
+        }
+        // Automatic retry via unary endpoint if streaming failed before first chunk
+        const fallbackReply = await requestUnaryReply(payloadMessages, controller.signal);
+        setLoading(false);
+        setMessages((prev) => [
+          ...prev,
+          { id: assistantId, role: 'assistant', text: fallbackReply },
+        ]);
+      }
+
+      retryableMessagesRef.current = null;
+      setCanRetryText(false);
+    } catch (err) {
+      if (err instanceof DOMException && err.name === 'AbortError') {
+        return;
+      }
+      setCanRetryText(true);
+      const fallbackLabel =
+        language === 'ar'
+          ? 'تعذر الاتصال'
+          : t.ai.errorPrefix.replace(/[:\s]+$/, '') || 'Unable to connect';
+      setError(fallbackLabel);
+    } finally {
+      if (chatAbortRef.current === controller) {
+        chatAbortRef.current = null;
+      }
+      setLoading(false);
+    }
+  };
+
   const sendTextMessage = async (promptText: string) => {
     const trimmed = promptText.trim();
     if (!trimmed || loading) return;
 
-    setError(null);
     stopBubblePlayback();
 
     const userMsg: ChatMessage = {
@@ -765,103 +937,12 @@ export const SakinaAiView: React.FC<SakinaAiViewProps> = ({
     const nextMessages = [...messages, userMsg];
     setMessages(nextMessages);
     setInput('');
-    setLoading(true);
+    await executeTextRequest(nextMessages);
+  };
 
-    chatAbortRef.current?.abort();
-    const controller = new AbortController();
-    chatAbortRef.current = controller;
-
-    try {
-      const payloadMessages = nextMessages
-        .filter((m) => Boolean(m.text))
-        .map((m) => ({
-          role: m.role,
-          text: String(m.text || ''),
-        }));
-
-      const res = await fetch('/api/ai/chat/stream', {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({
-          messages: payloadMessages,
-          lang: language,
-          darijaMode,
-          cityName,
-          countryName,
-        }),
-        signal: controller.signal,
-      });
-
-      const contentType = res.headers.get('content-type') || '';
-      if (!res.ok || !contentType.includes('text/event-stream') || !res.body) {
-        const errJson = (await res.json().catch(() => ({}))) as { error?: string };
-        throw new Error(errJson.error || `Request failed (${res.status})`);
-      }
-
-      const reader = res.body.getReader();
-      const decoder = new TextDecoder();
-      let sseBuffer = '';
-      const assistantId = `a-${Date.now()}`;
-      let fullReply = '';
-      let bubbleCreated = false;
-
-      while (true) {
-        const { done, value } = await reader.read();
-        if (done) break;
-        sseBuffer += decoder.decode(value, { stream: true });
-
-        let newlineIdx = sseBuffer.indexOf('\n');
-        while (newlineIdx !== -1) {
-          const rawLine = sseBuffer.slice(0, newlineIdx).trim();
-          sseBuffer = sseBuffer.slice(newlineIdx + 1);
-
-          if (rawLine.startsWith('data:')) {
-            const jsonStr = rawLine.slice(5).trim();
-            if (jsonStr) {
-              const evt = JSON.parse(jsonStr) as {
-                chunk?: string;
-                done?: boolean;
-                error?: string;
-              };
-              if (evt.error) {
-                throw new Error(evt.error);
-              }
-              if (evt.chunk) {
-                fullReply += evt.chunk;
-                if (!bubbleCreated) {
-                  bubbleCreated = true;
-                  setLoading(false);
-                  setMessages((prev) => [
-                    ...prev,
-                    { id: assistantId, role: 'assistant', text: fullReply },
-                  ]);
-                } else {
-                  setMessages((prev) =>
-                    prev.map((m) => (m.id === assistantId ? { ...m, text: fullReply } : m))
-                  );
-                }
-              }
-            }
-          }
-          newlineIdx = sseBuffer.indexOf('\n');
-        }
-      }
-
-      if (!fullReply.trim()) {
-        throw new Error('Empty response from Gemini model');
-      }
-    } catch (err) {
-      if (err instanceof DOMException && err.name === 'AbortError') {
-        return;
-      }
-      const msg = err instanceof Error ? err.message : 'Unknown error';
-      setError(`${t.ai.errorPrefix}${msg}`);
-    } finally {
-      if (chatAbortRef.current === controller) {
-        chatAbortRef.current = null;
-      }
-      setLoading(false);
-    }
+  const retryLastTextMessage = () => {
+    if (loading || !retryableMessagesRef.current) return;
+    void executeTextRequest(retryableMessagesRef.current);
   };
 
   const handleSubmit = (e: React.FormEvent) => {
@@ -873,6 +954,8 @@ export const SakinaAiView: React.FC<SakinaAiViewProps> = ({
     chatAbortRef.current?.abort();
     closeLiveSession();
     stopBubblePlayback();
+    retryableMessagesRef.current = null;
+    setCanRetryText(false);
     setMessages([{ id: 'welcome', role: 'assistant', text: t.ai.welcome }]);
     setError(null);
   };
@@ -1046,8 +1129,19 @@ export const SakinaAiView: React.FC<SakinaAiViewProps> = ({
         )}
 
         {error && (
-          <div className="rounded-xl p-3 bg-red-50 dark:bg-red-950/40 border border-red-200 dark:border-red-900 text-xs sm:text-sm text-red-700 dark:text-red-300">
-            {error}
+          <div className="rounded-xl p-3 bg-red-50 dark:bg-red-950/40 border border-red-200 dark:border-red-900 text-xs sm:text-sm text-red-700 dark:text-red-300 flex items-center justify-between gap-3">
+            <span>{error}</span>
+            {canRetryText && (
+              <button
+                type="button"
+                onClick={retryLastTextMessage}
+                disabled={loading}
+                className="inline-flex items-center gap-1.5 shrink-0 px-3 py-1.5 rounded-lg bg-red-600 hover:bg-red-700 disabled:opacity-50 text-white text-xs font-semibold transition-colors"
+              >
+                <RotateCcw className="w-3.5 h-3.5" />
+                <span>{language === 'ar' ? 'عاود حاول' : 'Retry'}</span>
+              </button>
+            )}
           </div>
         )}
 
