@@ -6,8 +6,6 @@ import { fileURLToPath } from 'url';
 import dotenv from 'dotenv';
 import { LiveServerMessage, Modality } from '@google/genai';
 import { Country, City } from 'country-state-city';
-import { createRequire } from 'module';
-import type * as WebPushType from 'web-push';
 import { WebSocketServer, WebSocket } from 'ws';
 import {
   buildSakinaChatRequest,
@@ -20,13 +18,17 @@ import {
   resolveAiLanguageLabel,
 } from './api/_lib/sakinaAi';
 import {
+  dispatchDuePrayerPushes,
+  getVapidConfig,
+  loadAllPushSubscriptions,
+  saveAllPushSubscriptions,
+  validatePushSubscribeBody,
+} from './api/_lib/push';
+import {
   buildAndroidProjectEntries,
   buildZipBuffer,
   MOROCCO_30D_FALLBACK,
 } from './src/androidExport.ts';
-
-const require = createRequire(import.meta.url);
-const webpush = require('web-push') as typeof WebPushType;
 
 dotenv.config();
 
@@ -181,196 +183,6 @@ const ADHAN_UPSTREAM_URLS: Record<string, string> = {
   aqsa: 'https://www.islamcan.com/audio/adhan/azan3.mp3',
 };
 const adhanAudioBufferCache = new Map<string, { buffer: Buffer; contentType: string }>();
-
-interface StoredPushDay {
-  dateKey: string;
-  fajrMs: number;
-  dhuhrMs: number;
-  asrMs: number;
-  maghribMs: number;
-  ishaMs: number;
-}
-
-interface StoredPushRecord {
-  endpoint: string;
-  subscription: WebPushType.PushSubscription;
-  cityName: string;
-  language: string;
-  enabledPrayers: Record<'fajr' | 'dhuhr' | 'asr' | 'maghrib' | 'isha', boolean>;
-  preAdhanAlert10Min: boolean;
-  schedule30Days: StoredPushDay[];
-  firedKeys: string[];
-  updatedAt: number;
-}
-
-const VAPID_FILE = path.resolve(__dirname, '.sakina-vapid.json');
-const SUBS_FILE = path.resolve(__dirname, '.sakina-push-subs.json');
-
-function initVapidKeys(): { publicKey: string; privateKey: string } {
-  try {
-    if (fs.existsSync(VAPID_FILE)) {
-      const parsed = JSON.parse(fs.readFileSync(VAPID_FILE, 'utf-8')) as {
-        publicKey?: string;
-        privateKey?: string;
-      };
-      if (parsed.publicKey && parsed.privateKey) {
-        return { publicKey: parsed.publicKey, privateKey: parsed.privateKey };
-      }
-    }
-  } catch {
-    // ignore read error
-  }
-
-  const keys = webpush.generateVAPIDKeys();
-  try {
-    fs.writeFileSync(VAPID_FILE, JSON.stringify(keys, null, 2));
-  } catch {
-    // ignore write error on read-only FS
-  }
-  return keys;
-}
-
-const vapidKeys = initVapidKeys();
-webpush.setVapidDetails(
-  'mailto:sakina.app.ma@gmail.com',
-  vapidKeys.publicKey,
-  vapidKeys.privateKey
-);
-
-const pushSubscriptions = new Map<string, StoredPushRecord>();
-
-try {
-  if (fs.existsSync(SUBS_FILE)) {
-    const raw = JSON.parse(fs.readFileSync(SUBS_FILE, 'utf-8')) as StoredPushRecord[];
-    if (Array.isArray(raw)) {
-      for (const rec of raw) {
-        if (rec && rec.endpoint && rec.subscription) {
-          pushSubscriptions.set(rec.endpoint, rec);
-        }
-      }
-    }
-  }
-} catch {
-  // ignore malformed push store
-}
-
-function persistPushSubscriptions() {
-  try {
-    fs.writeFileSync(SUBS_FILE, JSON.stringify(Array.from(pushSubscriptions.values())));
-  } catch {
-    // ignore disk failure
-  }
-}
-
-const PRAYER_NAMES_AR: Record<'fajr' | 'dhuhr' | 'asr' | 'maghrib' | 'isha', string> = {
-  fajr: 'الفجر',
-  dhuhr: 'الظهر',
-  asr: 'العصر',
-  maghrib: 'المغرب',
-  isha: 'العشاء',
-};
-
-const PRAYER_NAMES_EN: Record<'fajr' | 'dhuhr' | 'asr' | 'maghrib' | 'isha', string> = {
-  fajr: 'Fajr',
-  dhuhr: 'Dhuhr',
-  asr: 'Asr',
-  maghrib: 'Maghrib',
-  isha: 'Isha',
-};
-
-async function dispatchDuePrayerPushes() {
-  if (pushSubscriptions.size === 0) return;
-  const nowMs = Date.now();
-  const prayerKeys: Array<'fajr' | 'dhuhr' | 'asr' | 'maghrib' | 'isha'> = [
-    'fajr',
-    'dhuhr',
-    'asr',
-    'maghrib',
-    'isha',
-  ];
-  let dirty = false;
-
-  for (const [endpoint, record] of pushSubscriptions.entries()) {
-    for (const day of record.schedule30Days || []) {
-      for (const pKey of prayerKeys) {
-        if (!record.enabledPrayers?.[pKey]) continue;
-        const targetMs = day[`${pKey}Ms`];
-        if (!Number.isFinite(targetMs) || targetMs <= 0) continue;
-
-        // 1) Exact prayer time window (within [-20s, +45s])
-        const adhanTag = `adhan-${day.dateKey}-${pKey}`;
-        const diffMs = nowMs - targetMs;
-        if (diffMs >= -15000 && diffMs <= 55000 && !record.firedKeys.includes(adhanTag)) {
-          record.firedKeys.push(adhanTag);
-          if (record.firedKeys.length > 200) record.firedKeys = record.firedKeys.slice(-120);
-          dirty = true;
-
-          const isArabic = record.language === 'ar' || record.language === 'ur';
-          const pName = isArabic ? PRAYER_NAMES_AR[pKey] : PRAYER_NAMES_EN[pKey];
-          const body = isArabic
-            ? `حان الآن وقت صلاة ${pName} - ${record.cityName}`
-            : `Time for ${pName} prayer - ${record.cityName}`;
-
-          const payload = JSON.stringify({
-            title: 'السكينة AI',
-            body,
-            prayerKey: pKey,
-            cityName: record.cityName,
-            alertType: 'adhan',
-            url: `/?playAdhan=${pKey}`,
-            tag: adhanTag,
-          });
-
-          webpush.sendNotification(record.subscription, payload).catch((err) => {
-            if (err && (err.statusCode === 404 || err.statusCode === 410)) {
-              pushSubscriptions.delete(endpoint);
-              persistPushSubscriptions();
-            }
-          });
-        }
-
-        // 2) Optional 10-minute pre-Adhan alert
-        if (record.preAdhanAlert10Min) {
-          const preTargetMs = targetMs - 10 * 60 * 1000;
-          const preTag = `pre10-${day.dateKey}-${pKey}`;
-          const preDiff = nowMs - preTargetMs;
-          if (preDiff >= -15000 && preDiff <= 55000 && !record.firedKeys.includes(preTag)) {
-            record.firedKeys.push(preTag);
-            if (record.firedKeys.length > 200) record.firedKeys = record.firedKeys.slice(-120);
-            dirty = true;
-
-            const isArabic = record.language === 'ar' || record.language === 'ur';
-            const pName = isArabic ? PRAYER_NAMES_AR[pKey] : PRAYER_NAMES_EN[pKey];
-            const body = isArabic
-              ? `باقي 10 دقائق على صلاة ${pName} - ${record.cityName}`
-              : `10 minutes left until ${pName} - ${record.cityName}`;
-
-            const payload = JSON.stringify({
-              title: 'السكينة AI',
-              body,
-              prayerKey: pKey,
-              cityName: record.cityName,
-              alertType: 'pre-alert',
-              url: '/',
-              tag: preTag,
-            });
-
-            webpush.sendNotification(record.subscription, payload).catch((err) => {
-              if (err && (err.statusCode === 404 || err.statusCode === 410)) {
-                pushSubscriptions.delete(endpoint);
-                persistPushSubscriptions();
-              }
-            });
-          }
-        }
-      }
-    }
-  }
-
-  if (dirty) {
-    persistPushSubscriptions();
-  }
-}
 
 async function startServer() {
   const app = express();
@@ -1012,106 +824,49 @@ out center 40;
     }
   });
 
-  // 8. Web Push VAPID public key & subscription management for closed-app notifications
+  // 8. Web Push VAPID public key, subscription management, and cron notification endpoint
   app.get('/api/push/vapid-public-key', (_req, res) => {
-    res.json({ publicKey: vapidKeys.publicKey });
+    const { publicKey } = getVapidConfig();
+    res.json({ publicKey });
   });
 
-  app.post('/api/push/subscribe', (req, res) => {
-    const body = req.body as {
-      subscription?: WebPushType.PushSubscription;
-      cityName?: string;
-      language?: string;
-      enabledPrayers?: Record<'fajr' | 'dhuhr' | 'asr' | 'maghrib' | 'isha', boolean>;
-      preAdhanAlert10Min?: boolean;
-      schedule30Days?: StoredPushDay[];
-    };
-
-    if (!body?.subscription?.endpoint) {
-      res.status(400).json({ error: 'Valid push subscription is required' });
+  app.post('/api/push/subscribe', async (req, res) => {
+    const validated = validatePushSubscribeBody(req.body);
+    if (validated.ok === false) {
+      res.status(400).json({ error: validated.error });
       return;
     }
 
-    const existing = pushSubscriptions.get(body.subscription.endpoint);
-    pushSubscriptions.set(body.subscription.endpoint, {
-      endpoint: body.subscription.endpoint,
-      subscription: body.subscription,
-      cityName: body.cityName || 'المغرب',
-      language: body.language || 'ar',
-      enabledPrayers: body.enabledPrayers || {
-        fajr: true,
-        dhuhr: true,
-        asr: true,
-        maghrib: true,
-        isha: true,
-      },
-      preAdhanAlert10Min: Boolean(body.preAdhanAlert10Min),
-      schedule30Days: Array.isArray(body.schedule30Days) ? body.schedule30Days.slice(0, 35) : [],
+    const map = await loadAllPushSubscriptions();
+    const existing = map.get(validated.record.endpoint);
+    map.set(validated.record.endpoint, {
+      ...validated.record,
       firedKeys: existing?.firedKeys || [],
       updatedAt: Date.now(),
     });
-    persistPushSubscriptions();
+    await saveAllPushSubscriptions(map);
     res.json({ ok: true });
   });
 
-  app.post('/api/push/unsubscribe', (req, res) => {
+  app.post('/api/push/unsubscribe', async (req, res) => {
     const endpoint = String((req.body as { endpoint?: string })?.endpoint || '');
-    if (endpoint && pushSubscriptions.delete(endpoint)) {
-      persistPushSubscriptions();
+    if (endpoint) {
+      const map = await loadAllPushSubscriptions();
+      if (map.delete(endpoint)) {
+        await saveAllPushSubscriptions(map);
+      }
     }
     res.json({ ok: true });
   });
 
-  app.post('/api/push/schedule-test', (req, res) => {
-    const body = req.body as {
-      subscription?: WebPushType.PushSubscription;
-      cityName?: string;
-      language?: string;
-      delaySeconds?: number;
-      muezzin?: string;
-      tag?: string;
-    };
-
-    if (!body?.subscription?.endpoint) {
-      res.status(400).json({ error: 'Valid push subscription is required' });
+  app.all('/api/cron/adhan', async (req, res) => {
+    const cronSecret = process.env.CRON_SECRET?.trim();
+    if (cronSecret && req.headers.authorization !== `Bearer ${cronSecret}`) {
+      res.status(401).json({ error: 'Unauthorized' });
       return;
     }
-
-    const delaySeconds = Math.min(Math.max(Number(body.delaySeconds) || 120, 5), 600);
-    const cityName = body.cityName || 'المغرب';
-    const lang = body.language || 'ar';
-    const muezzin = body.muezzin || 'moroccan';
-    const tag = body.tag || `test-adhan-${Date.now()}`;
-    const targetMs = Date.now() + delaySeconds * 1000;
-    const isArabic = lang === 'ar' || lang === 'ur';
-
-    const notificationBody = isArabic
-      ? `حان الآن وقت أذان (الأذان المغربي) - ${cityName}`
-      : `Time for Adhan (Moroccan Adhan) - ${cityName}`;
-
-    const subscription = body.subscription;
-
-    setTimeout(() => {
-      const payload = JSON.stringify({
-        title: 'السكينة AI',
-        body: notificationBody,
-        prayerKey: 'test',
-        muezzin,
-        cityName,
-        alertType: 'adhan',
-        url: `/?playAdhan=test&muezzin=${encodeURIComponent(muezzin)}&city=${encodeURIComponent(cityName)}`,
-        tag,
-      });
-
-      webpush.sendNotification(subscription, payload).catch((err) => {
-        if (err && (err.statusCode === 404 || err.statusCode === 410)) {
-          pushSubscriptions.delete(subscription.endpoint);
-          persistPushSubscriptions();
-        }
-      });
-    }, delaySeconds * 1000);
-
-    res.json({ ok: true, targetMs, tag });
+    const result = await dispatchDuePrayerPushes();
+    res.json({ ok: true, ...result });
   });
 
   // 9. One-click ready-to-open Android Studio project ZIP (code + Moroccan Adhan MP3 + 30-day Morocco schedule)
@@ -1216,11 +971,7 @@ out center 40;
     }
   });
 
-  setInterval(() => {
-    dispatchDuePrayerPushes().catch(() => {
-      // ignore scheduler cycle errors
-    });
-  }, 20000);
+  // Prayer push notifications are triggered by /api/cron/adhan (Vercel Cron)
 
   if (process.env.NODE_ENV !== 'production') {
     let viteMiddleware: express.RequestHandler | null = null;

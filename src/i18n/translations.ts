@@ -413,8 +413,8 @@ export const TRANSLATIONS: Record<CoreLanguageCode, UITranslation> = {
       adhanModeTitle: 'وضع تنبيه الأذان',
       adhanModeFull: 'أذان كامل فالخلفية',
       adhanModeFullDesc: 'كيطلع إشعار كيبقى حتى تبرك عليه، وملي تفتحو كيخدم الأذان كامل',
-      adhanModeNotif: 'غير إشعار',
-      adhanModeNotifDesc: 'إشعار مكتوب فيه حان الآن وقت الصلاة بلا صوت',
+      adhanModeNotif: 'مفعل (أذان داخل التطبيق وإشعار خارجه)',
+      adhanModeNotifDesc: 'داخل التطبيق كيخدم الأذان بسمية الصلاة، وخارج التطبيق كيطلع غير إشعار',
       adhanModeOff: 'طافي',
       adhanModeOffDesc: 'إيقاف جميع الإشعارات وصوت الأذان',
       adhanPrayers: {
@@ -656,8 +656,8 @@ export const TRANSLATIONS: Record<CoreLanguageCode, UITranslation> = {
       adhanModeTitle: 'Adhan Alert Mode',
       adhanModeFull: 'Full Adhan in background',
       adhanModeFullDesc: 'Persistent notification; tap to open and play full Adhan',
-      adhanModeNotif: 'Notification only',
-      adhanModeNotifDesc: 'Silent prayer-time notification with no sound',
+      adhanModeNotif: 'In-app Adhan & notification outside',
+      adhanModeNotifDesc: 'Plays Adhan with prayer name inside app, notification only outside',
       adhanModeOff: 'Off',
       adhanModeOffDesc: 'Disable all Adhan alerts and notifications',
       adhanPrayers: {
@@ -899,8 +899,8 @@ export const TRANSLATIONS: Record<CoreLanguageCode, UITranslation> = {
       adhanModeTitle: 'Mode d’alerte Adhan',
       adhanModeFull: 'Adhan complet en arrière-plan',
       adhanModeFullDesc: 'Notification persistante ; appuyez pour lancer l’Adhan complet',
-      adhanModeNotif: 'Notification seule',
-      adhanModeNotifDesc: 'Notification silencieuse sans son',
+      adhanModeNotif: 'Adhan dans l’app et notification hors app',
+      adhanModeNotifDesc: 'Adhan avec nom de la prière dans l’app, notification seule dehors',
       adhanModeOff: 'Désactivé',
       adhanModeOffDesc: 'Supprimer toutes les notifications et l’Adhan',
       adhanPrayers: {

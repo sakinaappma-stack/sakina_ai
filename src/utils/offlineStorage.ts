@@ -398,10 +398,7 @@ async function saveNotificationConfigIdb(config: unknown): Promise<void> {
 }
 
 export async function cancelAllAdhanNotificationsInSw(): Promise<void> {
-  await saveNotificationConfigIdb({
-    adhanMode: 'adhan_off',
-    schedule30Days: [],
-  });
+  await saveNotificationConfigIdb({ adhanMode: 'adhan_off' });
 
   if (!('serviceWorker' in navigator)) return;
   try {
@@ -409,14 +406,40 @@ export async function cancelAllAdhanNotificationsInSw(): Promise<void> {
     registration.active?.postMessage({
       type: 'CANCEL_ALL_NOTIFICATIONS',
     });
+
+    if ('pushManager' in registration) {
+      const sub = await registration.pushManager.getSubscription();
+      if (sub) {
+        await fetch('/api/push/unsubscribe', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ endpoint: sub.endpoint }),
+        }).catch(() => {});
+        await sub.unsubscribe().catch(() => {});
+      }
+    }
   } catch {
     // ignore SW unavailable
   }
 }
 
+function urlBase64ToUint8Array(base64String: string): Uint8Array<ArrayBuffer> {
+  const padding = '='.repeat((4 - (base64String.length % 4)) % 4);
+  const base64 = (base64String + padding).replace(/-/g, '+').replace(/_/g, '/');
+  const rawData = atob(base64);
+  const buffer = new ArrayBuffer(rawData.length);
+  const outputArray = new Uint8Array(buffer);
+  for (let i = 0; i < rawData.length; ++i) {
+    outputArray[i] = rawData.charCodeAt(i);
+  }
+  return outputArray;
+}
+
 export async function syncNotificationsWithSwAndServer(params: {
   calendar: Stored30DayCalendar;
   adhanSettings: AdhanSettings;
+  calculationMethod?: CalculationMethodId;
+  madhab?: MadhabId;
   language: LanguageCode;
 }): Promise<void> {
   if (params.adhanSettings.mode === 'adhan_off') {
@@ -424,37 +447,64 @@ export async function syncNotificationsWithSwAndServer(params: {
     return;
   }
 
-  const compactDays = params.calendar.days.map((d) => ({
-    dateKey: d.dateKey,
-    fajrMs: d.fajrMs,
-    dhuhrMs: d.dhuhrMs,
-    asrMs: d.asrMs,
-    maghribMs: d.maghribMs,
-    ishaMs: d.ishaMs,
-  }));
-
-  const payload = {
-    adhanMode: params.adhanSettings.mode,
-    muezzin: params.adhanSettings.muezzin,
-    cityName: params.calendar.cityName,
-    language: params.language,
-    enabledPrayers: params.adhanSettings.enabledPrayers,
-    preAdhanAlert10Min: params.adhanSettings.preAdhanAlert10Min,
-    schedule30Days: compactDays,
-  };
-
-  await saveNotificationConfigIdb(payload);
+  await saveNotificationConfigIdb({ adhanMode: params.adhanSettings.mode });
 
   if (!('serviceWorker' in navigator)) return;
 
   try {
     const registration = await navigator.serviceWorker.ready;
     registration.active?.postMessage({
-      type: 'SCHEDULE_PRAYERS',
-      payload,
+      type: 'SYNC_NOTIF_MODE',
+      payload: { adhanMode: params.adhanSettings.mode },
+    });
+
+    if (
+      typeof Notification === 'undefined' ||
+      Notification.permission !== 'granted' ||
+      !('pushManager' in registration)
+    ) {
+      return;
+    }
+
+    let sub = await registration.pushManager.getSubscription();
+    if (!sub) {
+      const keyRes = await fetch('/api/push/vapid-public-key');
+      if (!keyRes.ok) return;
+      const keyJson = (await keyRes.json()) as { publicKey?: string };
+      if (!keyJson.publicKey) return;
+
+      sub = await registration.pushManager.subscribe({
+        userVisibleOnly: true,
+        applicationServerKey: urlBase64ToUint8Array(keyJson.publicKey),
+      });
+    }
+
+    const compactDays = params.calendar.days.map((d) => ({
+      dateKey: d.dateKey,
+      fajrMs: d.fajrMs,
+      dhuhrMs: d.dhuhrMs,
+      asrMs: d.asrMs,
+      maghribMs: d.maghribMs,
+      ishaMs: d.ishaMs,
+    }));
+
+    await fetch('/api/push/subscribe', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        subscription: sub.toJSON(),
+        cityName: params.calendar.cityName,
+        cityLat: params.calendar.lat,
+        cityLng: params.calendar.lng,
+        calculationMethod: params.calculationMethod || 'Morocco',
+        madhab: params.madhab || 'shafi',
+        language: params.language,
+        enabledPrayers: params.adhanSettings.enabledPrayers,
+        schedule30Days: compactDays,
+      }),
     });
   } catch {
-    // Service Worker scheduling unavailable in this preview context
+    // Push subscription unavailable in this preview context
   }
 }
 
@@ -462,20 +512,10 @@ export async function showPrayerNotificationViaSw(params: {
   title: string;
   body: string;
   prayerKey: AdhanPrayerKey | 'test';
-  muezzin?: MuezzinId;
   cityName: string;
-  alertType: 'adhan' | 'notif-only' | 'pre-alert';
-  silent?: boolean;
   tag: string;
 }): Promise<void> {
   if (typeof Notification === 'undefined' || Notification.permission !== 'granted') return;
-  const muezzinQuery = params.muezzin ? `&muezzin=${encodeURIComponent(params.muezzin)}` : '';
-  const targetUrl =
-    params.alertType === 'adhan'
-      ? `/?playAdhan=${params.prayerKey}${muezzinQuery}&city=${encodeURIComponent(params.cityName)}`
-      : '/';
-  const isSilent = Boolean(params.silent || params.alertType === 'notif-only');
-  const isPersistent = params.alertType === 'adhan';
 
   try {
     if ('serviceWorker' in navigator) {
@@ -485,73 +525,17 @@ export async function showPrayerNotificationViaSw(params: {
         icon: '/pwa-192x192.png',
         badge: '/pwa-192x192.png',
         tag: params.tag,
-        renotify: true,
-        requireInteraction: isPersistent,
-        silent: isSilent,
-        ...(isSilent ? {} : { vibrate: [300, 150, 300] }),
-        data: {
-          url: targetUrl,
-          prayerKey: params.prayerKey,
-          muezzin: params.muezzin || '',
-          cityName: params.cityName,
-          alertType: params.alertType,
-        },
-      } as NotificationOptions);
+        data: { url: '/' },
+      });
       return;
     }
     new Notification(params.title, {
       body: params.body,
       icon: '/pwa-192x192.png',
       tag: params.tag,
-      silent: isSilent,
-      requireInteraction: isPersistent,
     });
   } catch {
     // ignore notification error
   }
 }
 
-export async function scheduleTestAdhanIn2Min(params: {
-  cityName: string;
-  language: LanguageCode;
-  muezzin?: MuezzinId;
-  delaySeconds?: number;
-  adhanMode?: 'adhan_full' | 'adhan_notif' | 'adhan_off';
-}): Promise<{ targetMs: number; tag: string; pushScheduled: boolean }> {
-  const delaySeconds = params.delaySeconds ?? 120;
-  const muezzin: MuezzinId = params.muezzin || 'moroccan';
-  const targetMs = Date.now() + delaySeconds * 1000;
-  const tag = `test-adhan-${targetMs}`;
-
-  if (params.adhanMode === 'adhan_off') {
-    return { targetMs, tag, pushScheduled: false };
-  }
-
-  // Ensure Moroccan Adhan MP3 is cached for instant playback when full Adhan is enabled
-  if (params.adhanMode !== 'adhan_notif') {
-    void cacheSelectedAdhanAudio(muezzin);
-  }
-
-  if (!('serviceWorker' in navigator)) {
-    return { targetMs, tag, pushScheduled: false };
-  }
-
-  try {
-    const registration = await navigator.serviceWorker.ready;
-    registration.active?.postMessage({
-      type: 'SCHEDULE_TEST_ADHAN',
-      payload: {
-        targetMs,
-        cityName: params.cityName,
-        language: params.language,
-        muezzin,
-        adhanMode: params.adhanMode || 'adhan_full',
-        tag,
-      },
-    });
-  } catch {
-    // In-app + SW trigger fallback still runs
-  }
-
-  return { targetMs, tag, pushScheduled: false };
-}

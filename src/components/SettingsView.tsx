@@ -388,15 +388,9 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
             <span className="block text-xs font-semibold text-[#436155] dark:text-[#9EC0B2]">
               {t.settings.adhanModeTitle}
             </span>
-            <div role="radiogroup" aria-label={t.settings.adhanModeTitle} className="grid grid-cols-1 sm:grid-cols-3 gap-2.5">
+            <div role="radiogroup" aria-label={t.settings.adhanModeTitle} className="grid grid-cols-1 sm:grid-cols-2 gap-2.5">
               {(
                 [
-                  {
-                    id: 'adhan_full' as AdhanMode,
-                    label: t.settings.adhanModeFull,
-                    desc: t.settings.adhanModeFullDesc,
-                    icon: Volume2,
-                  },
                   {
                     id: 'adhan_notif' as AdhanMode,
                     label: t.settings.adhanModeNotif,

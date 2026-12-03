@@ -30,7 +30,6 @@ import {
   isAdhanAudioCached as checkIsAdhanAudioCached,
   load30DayCalendarFromCacheApi,
   load30DayCalendarFromStorage,
-  scheduleTestAdhanIn2Min,
   showPrayerNotificationViaSw,
   syncNotificationsWithSwAndServer,
 } from './utils/offlineStorage';
@@ -57,10 +56,10 @@ const TEST_ADHAN_STORAGE_KEY = 'sakina_test_adhan_target_v1';
 const ADHAN_MODE_STORAGE_KEY = 'sakina_adhan_mode_v1';
 
 function normalizeAdhanMode(value: unknown): AdhanMode {
-  if (value === 'adhan_notif' || value === 'adhan_off' || value === 'adhan_full') {
-    return value;
+  if (value === 'adhan_off') {
+    return 'adhan_off';
   }
-  return 'adhan_full';
+  return 'adhan_notif';
 }
 
 interface AladhanTimings {
@@ -91,7 +90,7 @@ const DEFAULT_SETTINGS: AppSettings = {
   reciterId: 'alafasy',
   aiVoice: 'woman',
   adhan: {
-    mode: 'adhan_full',
+    mode: 'adhan_notif',
     muezzin: 'moroccan',
     enabledPrayers: {
       fajr: true,
@@ -281,7 +280,6 @@ export default function App() {
       return false;
     }
   });
-  const [pendingAdhanAutoplay, setPendingAdhanAutoplay] = useState(false);
 
   // Adhan playback & alert banner state
   const [isAdhanPlaying, setIsAdhanPlaying] = useState(false);
@@ -466,15 +464,24 @@ export default function App() {
     };
   }, [settings.adhan.muezzin]);
 
-  // Keep Service Worker & Web Push synchronized with 30-day prayer times & Adhan preferences
+  // Keep Service Worker & Vercel Cron Web Push synchronized with prayer times & Adhan preferences
   useEffect(() => {
     if (!calendar30d || calendar30d.days.length === 0) return;
     syncNotificationsWithSwAndServer({
       calendar: calendar30d,
       adhanSettings: settings.adhan,
+      calculationMethod: settings.calculationMethod,
+      madhab: settings.madhab,
       language: settings.language,
     });
-  }, [calendar30d, settings.adhan, settings.language, notificationPermission]);
+  }, [
+    calendar30d,
+    settings.adhan,
+    settings.calculationMethod,
+    settings.madhab,
+    settings.language,
+    notificationPermission,
+  ]);
 
   const selectedCountry = useMemo(
     () => countries.find((c) => c.isoCode === settings.countryIso),
@@ -590,15 +597,11 @@ export default function App() {
       adhanBlobRevokeRef.current();
       adhanBlobRevokeRef.current = null;
     }
-    setPendingAdhanAutoplay(false);
     setIsAdhanPlaying(false);
   };
 
-  const lastRequestedMuezzinRef = useRef<MuezzinId | undefined>(undefined);
-
   const playAdhanAudio = async (bannerText?: string, overrideMuezzin?: MuezzinId) => {
     const targetMuezzinId = overrideMuezzin || settings.adhan.muezzin;
-    lastRequestedMuezzinRef.current = targetMuezzinId;
     const muezzin = MUEZZINS.find((m) => m.id === targetMuezzinId) || MUEZZINS[0];
     const resolved = await getOfflinePlayableAdhanUrl(muezzin.id);
 
@@ -630,11 +633,9 @@ export default function App() {
     try {
       adhanAudioRef.current.muted = false;
       await adhanAudioRef.current.play();
-      setPendingAdhanAutoplay(false);
       setIsAdhanPlaying(true);
     } catch {
       setIsAdhanPlaying(false);
-      setPendingAdhanAutoplay(true);
       playGentleAlertChime();
     }
   };
@@ -660,6 +661,8 @@ export default function App() {
         await syncNotificationsWithSwAndServer({
           calendar: calendar30d,
           adhanSettings: settings.adhan,
+          calculationMethod: settings.calculationMethod,
+          madhab: settings.madhab,
           language: settings.language,
         });
       }
@@ -673,7 +676,6 @@ export default function App() {
       return;
     }
 
-    // 1. Ensure notification permission is requested on user gesture so alert works even when app is closed
     if (typeof Notification !== 'undefined' && Notification.permission === 'default') {
       try {
         const perm = await Notification.requestPermission();
@@ -683,41 +685,8 @@ export default function App() {
       }
     }
 
-    // 2. Prime Moroccan Adhan audio element silently on user click to unlock mobile autoplay after 2 min
-    if (settings.adhan.mode === 'adhan_full' && !isAdhanPlaying) {
-      try {
-        const resolved = await getOfflinePlayableAdhanUrl('moroccan');
-        if (!adhanAudioRef.current) {
-          adhanAudioRef.current = new Audio(resolved.url);
-          adhanAudioRef.current.onended = () => setIsAdhanPlaying(false);
-          adhanAudioRef.current.onerror = () => {
-            setIsAdhanPlaying(false);
-            playGentleAlertChime();
-          };
-        } else {
-          adhanAudioRef.current.src = resolved.url;
-        }
-        adhanAudioRef.current.muted = true;
-        await adhanAudioRef.current.play();
-        adhanAudioRef.current.pause();
-        adhanAudioRef.current.currentTime = 0;
-        adhanAudioRef.current.muted = false;
-      } catch {
-        if (adhanAudioRef.current) {
-          adhanAudioRef.current.muted = false;
-        }
-      }
-    }
-
-    // 3. Schedule Service Worker TimestampTrigger + in-app exact timer for 120s
-    const { targetMs, tag } = await scheduleTestAdhanIn2Min({
-      cityName: settings.cityName,
-      language: settings.language,
-      muezzin: 'moroccan',
-      delaySeconds: 120,
-      adhanMode: settings.adhan.mode,
-    });
-
+    const targetMs = Date.now() + 120 * 1000;
+    const tag = `test-adhan-${targetMs}`;
     testAdhanTagRef.current = tag;
     setTestAdhanTargetMs(targetMs);
     try {
@@ -803,38 +772,26 @@ export default function App() {
       return;
     }
 
-    if (meta.adhanMode === 'adhan_notif') {
-      const notifBody = `${meta.t.home.adhanNotifPrefix} ${meta.t.prayers.maghrib} - ${meta.cityName}`;
-      void showPrayerNotificationViaSw({
-        title: meta.t.appName,
-        body: notifBody,
-        prayerKey: 'test',
-        cityName: meta.cityName,
-        alertType: 'notif-only',
-        silent: true,
-        tag: tagOverride || testAdhanTagRef.current || `test-notif-${Date.now()}`,
-      });
-      return;
-    }
-
+    const isVisible = typeof document !== 'undefined' && document.visibilityState === 'visible';
     const isArabic = settings.language === 'ar' || settings.language === 'ur';
     const bannerText = isArabic
       ? `${meta.t.home.adhanRingingPrefix} (الأذان المغربي) - ${meta.cityName}`
       : `${meta.t.home.adhanRingingPrefix} (Moroccan Adhan) - ${meta.cityName}`;
 
-    void playAdhanAudio(bannerText, 'moroccan');
-    void showPrayerNotificationViaSw({
-      title: meta.t.appName,
-      body: bannerText,
-      prayerKey: 'test',
-      muezzin: 'moroccan',
-      cityName: meta.cityName,
-      alertType: 'adhan',
-      tag: tagOverride || testAdhanTagRef.current || `test-adhan-${Date.now()}`,
-    });
+    if (isVisible) {
+      void playAdhanAudio(bannerText, 'moroccan');
+    } else {
+      void showPrayerNotificationViaSw({
+        title: meta.t.appName,
+        body: bannerText,
+        prayerKey: 'test',
+        cityName: meta.cityName,
+        tag: tagOverride || testAdhanTagRef.current || `test-notif-${Date.now()}`,
+      });
+    }
   };
 
-  // Exact 2-minute test Adhan timer (works across tab switches & phone wake-ups)
+  // Exact 2-minute test Adhan timer (in-app Adhan when visible; notification-only otherwise)
   useEffect(() => {
     if (!testAdhanTargetMs) return;
     const remainingMs = testAdhanTargetMs - Date.now();
@@ -856,93 +813,14 @@ export default function App() {
     }
   }, [now, testAdhanTargetMs]);
 
-  // Handle opening app from closed-app notification click (?playAdhan=...) or SW postMessage
-  useEffect(() => {
-    const params = new URLSearchParams(window.location.search);
-    const playAdhanParam = params.get('playAdhan') as AdhanPrayerKey | 'test' | null;
-    const muezzinParam = (params.get('muezzin') as MuezzinId | null) || undefined;
-    if (
-      playAdhanParam &&
-      (['fajr', 'dhuhr', 'asr', 'maghrib', 'isha', 'test'] as string[]).includes(playAdhanParam)
-    ) {
-      const meta = latestNotificationMetaRef.current;
-      const cityParam = params.get('city') || meta.cityName;
-      const bannerText =
-        playAdhanParam === 'test'
-          ? `${meta.t.home.adhanRingingPrefix} - ${cityParam}`
-          : `${meta.t.home.adhanRingingPrefix} ${meta.t.prayers[playAdhanParam] || playAdhanParam} - ${cityParam}`;
-
-      setTestAdhanTargetMs(null);
-      try {
-        localStorage.removeItem(TEST_ADHAN_STORAGE_KEY);
-      } catch {
-        // ignore
-      }
-
-      void playAdhanAudio(
-        bannerText,
-        muezzinParam || (playAdhanParam === 'test' ? 'moroccan' : undefined)
-      );
-      window.history.replaceState({}, '', window.location.pathname);
-    }
-
-    if (!('serviceWorker' in navigator)) return;
-    const onSwMessage = (event: MessageEvent) => {
-      if (event.data?.type === 'PLAY_ADHAN') {
-        const meta = latestNotificationMetaRef.current;
-        if (meta.adhanMode === 'adhan_off') return;
-        const pKey = (event.data.prayerKey as AdhanPrayerKey | 'test') || 'fajr';
-        const mId = (event.data.muezzin as MuezzinId | undefined) || undefined;
-        const cName = event.data.cityName || meta.cityName;
-        const bannerText =
-          pKey === 'test'
-            ? `${meta.t.home.adhanRingingPrefix} - ${cName}`
-            : `${meta.t.home.adhanRingingPrefix} ${meta.t.prayers[pKey] || pKey} - ${cName}`;
-
-        if (pKey === 'test') {
-          setTestAdhanTargetMs(null);
-          try {
-            localStorage.removeItem(TEST_ADHAN_STORAGE_KEY);
-          } catch {
-            // ignore
-          }
-        }
-
-        void playAdhanAudio(bannerText, mId || (pKey === 'test' ? 'moroccan' : undefined));
-      }
-    };
-
-    navigator.serviceWorker.addEventListener('message', onSwMessage);
-    return () => {
-      navigator.serviceWorker.removeEventListener('message', onSwMessage);
-    };
-  }, []);
-
-  // Retry autoplay if cold-launched from notification click before user gesture
-  useEffect(() => {
-    if (!pendingAdhanAutoplay) return;
-    const resumeAudio = () => {
-      if (adhanAudioRef.current) {
-        adhanAudioRef.current
-          .play()
-          .then(() => {
-            setIsAdhanPlaying(true);
-            setPendingAdhanAutoplay(false);
-          })
-          .catch(() => {
-            // keep waiting for tap
-          });
-      }
-    };
-    window.addEventListener('pointerdown', resumeAudio, { once: true });
-    return () => window.removeEventListener('pointerdown', resumeAudio);
-  }, [pendingAdhanAutoplay]);
-
-  // Monitor exact prayer time & 10-minute pre-Adhan alert
+  // Monitor exact prayer time:
+  // 1. Inside app (visible): show prayer name banner & play Adhan audio
+  // 2. Outside app: notification only (dispatched by Vercel Cron / Web Push)
   useEffect(() => {
     if (settings.adhan.mode === 'adhan_off') return;
 
     const todayKey = now.toISOString().slice(0, 10);
+    const isVisible = typeof document !== 'undefined' && document.visibilityState === 'visible';
 
     for (const item of prayerComputation.schedule) {
       if (item.key === 'sunrise') continue;
@@ -954,7 +832,7 @@ export default function App() {
       const uniqueKey = `${todayKey}-${prayerKey}`;
 
       if (
-        settings.adhan.mode === 'adhan_full' &&
+        isVisible &&
         settings.adhan.preAdhanAlert10Min &&
         diffSec <= 600 &&
         diffSec >= 596 &&
@@ -964,44 +842,14 @@ export default function App() {
         playGentleAlertChime();
         const preText = `${t.home.preAlert10MinPrefix} ${t.prayers[prayerKey]} - ${settings.cityName}`;
         setActiveAlertBanner(preText);
-        void showPrayerNotificationViaSw({
-          title: t.appName,
-          body: preText,
-          prayerKey,
-          cityName: settings.cityName,
-          alertType: 'pre-alert',
-          tag: `pre10-${uniqueKey}`,
-        });
       }
 
       if (diffSec <= 0 && diffSec >= -2 && firedAdhanRef.current !== uniqueKey) {
         firedAdhanRef.current = uniqueKey;
-
-        if (settings.adhan.mode === 'adhan_notif') {
-          const notifText = `${t.home.adhanNotifPrefix} ${t.prayers[prayerKey]}`;
-          void showPrayerNotificationViaSw({
-            title: t.appName,
-            body: notifText,
-            prayerKey,
-            cityName: settings.cityName,
-            alertType: 'notif-only',
-            silent: true,
-            tag: `notif-${uniqueKey}`,
-          });
-          continue;
-        }
-
         const adhanText = `${t.home.adhanRingingPrefix} ${t.prayers[prayerKey]} - ${settings.cityName}`;
-        void playAdhanAudio(adhanText);
-        void showPrayerNotificationViaSw({
-          title: t.appName,
-          body: adhanText,
-          prayerKey,
-          muezzin: settings.adhan.muezzin,
-          cityName: settings.cityName,
-          alertType: 'adhan',
-          tag: `adhan-${uniqueKey}`,
-        });
+        if (isVisible) {
+          void playAdhanAudio(adhanText);
+        }
       }
     }
   }, [
@@ -1009,8 +857,6 @@ export default function App() {
     prayerComputation.schedule,
     settings.adhan,
     settings.cityName,
-    t.appName,
-    t.home.adhanNotifPrefix,
     t.home.adhanRingingPrefix,
     t.home.preAlert10MinPrefix,
     t.prayers,
@@ -1224,20 +1070,6 @@ export default function App() {
               <span>{activeAlertBanner || t.home.adhanRingingPrefix}</span>
             </div>
             <div className="flex items-center gap-2 shrink-0">
-              {pendingAdhanAutoplay && !isAdhanPlaying && (
-                <button
-                  type="button"
-                  onClick={() =>
-                    void playAdhanAudio(
-                      activeAlertBanner || undefined,
-                      lastRequestedMuezzinRef.current
-                    )
-                  }
-                  className="inline-flex items-center gap-1.5 min-h-[36px] px-3 py-1 rounded-lg bg-[#E5C366] text-[#061A14] text-xs font-bold"
-                >
-                  <span>{t.pwa.tapToPlayAdhan}</span>
-                </button>
-              )}
               <button
                 type="button"
                 onClick={() => {
